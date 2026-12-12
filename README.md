@@ -62,6 +62,10 @@ Il client esporta inoltre due tool propri:
   cartella. `remote_path` è relativo alla cartella o un percorso assoluto al suo
   interno; `local_path` è un file o una cartella esistente. Il contenuto è
   verificato con sha256.
+- **`proxy__files`** `{remote_path?, recursive?}` – elenca i file della cartella
+  del client sul server (o di una sua sottocartella): percorso relativo, tipo,
+  dimensione e data di modifica (UTC). Ricorsivo per default; i link che
+  portano fuori dalla cartella non vengono mostrati.
 
 (prefisso modificabile con `--local-prefix`, disattivabili con `--no-local-tools`).
 
@@ -233,6 +237,7 @@ legacy non è supportato.
 | `POST /v1/call` | `{server, method, params, timeout_ms?}` – metodi: `tools/call`, `resources/read`, `prompts/get`, `completion/complete`, `ping` | `{result}` oppure `{error:{code,message,data}}` |
 | `POST /v1/upload` | `?path=REL&overwrite=0\|1`, corpo = contenuto del file | `{path, relativePath, client, size, sha256}`; 400 percorso non valido, 403 upload disattivati, 409 file esistente, 413 troppo grande |
 | `GET /v1/download` | `?path=REL\|ASSOLUTO` (solo dentro `upload_dir/<client>`, anche seguendo i link) | contenuto del file, header `X-Server-Path` e `X-Content-SHA256`; 400/403 percorso non valido o esterno, 404 inesistente, 413 troppo grande |
+| `GET /v1/files` | `?path=SOTTOCARTELLA&recursive=0\|1` | `{root, path, entries: [{path, type, size, modified}], truncated}` (max 5000 voci) |
 | `POST /v1/reload` | `{server?, restart?}` | `{version}` |
 
 ## Client
@@ -285,7 +290,7 @@ non valido, `proxy__reload`, `proxy__status`, `proxy__upload` (sottocartelle,
 sovrascrittura, percorsi non sicuri, limite di dimensione, lettura del file da
 parte di un tool remoto), `proxy__download` (file scritto da un tool remoto,
 percorsi relativi e assoluti, sovrascrittura, percorsi esterni, fuga tramite
-symlink), riconnessione dopo un crash.
+symlink), `proxy__files` (elenco ricorsivo, sottocartella, percorsi esterni), riconnessione dopo un crash.
 Con `--scripts-dir` (impostato da `ctest` su Linux) usa anche gli script
 `mcp-proxy-services`, `mcp-proxy-keygen` e `mcp-proxy-gen-tls`.
 

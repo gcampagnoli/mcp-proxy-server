@@ -124,6 +124,25 @@ bool path_within(const std::filesystem::path& root, const std::filesystem::path&
     return true;
 }
 
+// ISO 8601 UTC time of a file.
+std::string iso_mtime(const std::filesystem::path& p) {
+    std::error_code ec;
+    auto ft = std::filesystem::last_write_time(p, ec);
+    if (ec) return {};
+    auto st = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+        ft - std::filesystem::file_time_type::clock::now() + std::chrono::system_clock::now());
+    std::time_t t = std::chrono::system_clock::to_time_t(st);
+    std::tm tm{};
+#ifdef _WIN32
+    gmtime_s(&tm, &t);
+#else
+    gmtime_r(&t, &tm);
+#endif
+    char buf[32];
+    std::strftime(buf, sizeof buf, "%Y-%m-%dT%H:%M:%SZ", &tm);
+    return buf;
+}
+
 // Methods a client may forward to a remote server.
 const std::set<std::string>& forwardable_methods() {
     static const std::set<std::string> m{"tools/call",      "resources/read",      "prompts/get",
@@ -484,6 +503,91 @@ int main(int argc, char** argv) {
         res.set_header("X-Content-SHA256",
                        to_hex(std::string(reinterpret_cast<const char*>(digest.data()), digest.size())));
         res.set_content(std::move(data), "application/octet-stream");
+    });
+
+    // Lists <upload_dir>/<client>/ (or a subdirectory of it). Links that lead
+    // outside the directory are left out; at most 5000 entries.
+    svr->Get("/v1/files", [&](const httplib::Request& req, httplib::Response& res) {
+        namespace fs = std::filesystem;
+        if (cfg.upload_dir.empty()) {
+            send_error(res, 403, rpc::InvalidRequest, "file transfer is disabled on this server (upload_dir not set)");
+            return;
+        }
+        std::string client = client_of(req);
+        std::error_code ec;
+        fs::path root = fs::path(cfg.upload_dir) / fs::u8path(client);
+        std::string root_text = fs::absolute(root, ec).lexically_normal().u8string();
+        fs::path croot = fs::canonical(root, ec);
+        if (ec) {  // nothing uploaded yet
+            send_json(res, {{"root", root_text}, {"path", ""}, {"entries", json::array()}, {"truncated", false}});
+            return;
+        }
+        std::string sub = req.get_param_value("path");
+        fs::path dir = croot;
+        if (!sub.empty() && sub != "." && sub != "/") {
+            fs::path raw = fs::u8path(sub);
+            fs::path candidate;
+            if (raw.is_absolute()) {
+                candidate = raw;
+            } else {
+                auto rel = safe_relative_path(sub);
+                if (!rel) {
+                    send_error(res, 400, rpc::InvalidParams, "invalid 'path'");
+                    return;
+                }
+                candidate = croot / fs::u8path(*rel);
+            }
+            dir = fs::weakly_canonical(candidate, ec);
+            if (ec || !path_within(croot, dir)) {
+                send_error(res, 403, rpc::InvalidParams, "only " + croot.u8string() + " can be listed");
+                return;
+            }
+            if (!fs::is_directory(dir, ec)) {
+                send_error(res, 404, rpc::InvalidParams, "no such directory: " + dir.u8string());
+                return;
+            }
+        }
+        std::string recursive_param = req.get_param_value("recursive");
+        bool recursive = recursive_param != "0" && recursive_param != "false";
+
+        const size_t limit = 5000;
+        json entries = json::array();
+        bool truncated = false;
+        auto add = [&](const fs::directory_entry& e) -> bool {
+            if (entries.size() >= limit) {
+                truncated = true;
+                return false;
+            }
+            std::error_code ec2;
+            fs::path real = fs::weakly_canonical(e.path(), ec2);
+            if (ec2 || !path_within(croot, real)) return true;  // link leading outside
+            std::string name = e.path().filename().u8string();
+            if (name.find(".upload-") != std::string::npos) return true;  // upload in progress
+            bool is_dir = fs::is_directory(real, ec2);
+            json item{{"path", e.path().lexically_relative(croot).generic_u8string()},
+                      {"type", is_dir ? "directory" : "file"},
+                      {"modified", iso_mtime(real)}};
+            if (!is_dir) item["size"] = fs::file_size(real, ec2);
+            entries.push_back(std::move(item));
+            return true;
+        };
+        if (recursive) {
+            for (fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end;
+                 !ec && it != end; it.increment(ec)) {
+                if (!add(*it)) break;
+            }
+        } else {
+            for (fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end;
+                 !ec && it != end; it.increment(ec)) {
+                if (!add(*it)) break;
+            }
+        }
+        std::sort(entries.begin(), entries.end(),
+                  [](const json& a, const json& b) { return a["path"].get<std::string>() < b["path"].get<std::string>(); });
+        send_json(res, {{"root", croot.u8string()},
+                        {"path", dir.lexically_relative(croot).generic_u8string()},
+                        {"entries", entries},
+                        {"truncated", truncated}});
     });
 
     svr->Post("/v1/reload", [&](const httplib::Request& req, httplib::Response& res) {

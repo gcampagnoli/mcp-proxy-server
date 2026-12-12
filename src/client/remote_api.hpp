@@ -35,6 +35,9 @@ public:
     // Fetches a file of the client's directory on the server (relative path
     // or absolute path inside it).
     Download download(const std::string& remote_path) const;
+    // Lists the client's directory on the server (or a subdirectory of it):
+    // {root, path, entries: [{path, type, size?, modified}], truncated}.
+    json files(const std::string& remote_path, bool recursive) const;
 
     const std::string& url() const { return url_; }
 

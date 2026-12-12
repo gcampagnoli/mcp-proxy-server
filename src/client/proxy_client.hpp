@@ -69,6 +69,7 @@ private:
     json tool_status();
     json tool_upload(const json& args);
     json tool_download(const json& args);
+    json tool_files(const json& args);
 
     bool refresh_catalog();
     Built build(const json& catalog) const;

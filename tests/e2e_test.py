@@ -403,6 +403,28 @@ def main():
         assert not os.path.exists(os.path.join(dl_dir, "bad"))
         print("ok  proxy__download (relative/absolute, overwrite, outside paths, symlink escape)")
 
+        # proxy__files: lists the client directory, a subdirectory, non-recursively; never outside it
+        ls = client.call("proxy__files", {})
+        assert not ls.get("isError"), ls
+        listing = ls["structuredContent"]
+        assert os.path.normcase(os.path.realpath(listing["root"])) == os.path.normcase(os.path.realpath(client_dir))
+        by_path = {e["path"]: e for e in listing["entries"]}
+        for want in ("board.bin", "boards/rev2/main.bin", "out/result.ses"):
+            assert by_path[want]["type"] == "file", (want, by_path)
+        assert by_path["out/result.ses"]["size"] == len(result_bytes)
+        assert by_path["boards"]["type"] == "directory" and by_path["board.bin"]["modified"].endswith("Z")
+        assert "escape.json" not in by_path, by_path  # link leading outside is left out
+        assert not any(".upload-" in p for p in by_path)
+        assert "out/result.ses" in text_of(ls)
+        sub = client.call("proxy__files", {"remote_path": "boards", "recursive": False})["structuredContent"]
+        assert [e["path"] for e in sub["entries"]] == ["boards/rev2"], sub
+        for bad in ("..", confdir):
+            ls = client.call("proxy__files", {"remote_path": bad})
+            assert ls.get("isError"), (bad, ls)
+        ls = client.call("proxy__files", {"remote_path": "nothing"})
+        assert ls.get("isError") and "no such directory" in text_of(ls), ls
+        print("ok  proxy__files (recursive, subdirectory, outside paths refused)")
+
         client.drain()
         assert text_of(client.call("alpha__grow")) == "extra_1"
         client.wait_notification("notifications/tools/list_changed")

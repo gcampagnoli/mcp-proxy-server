@@ -136,6 +136,24 @@ json ProxyClient::local_tool_defs() const {
               {{"type", "boolean"}, {"description", "Replace an existing local file (default: false)"}}}}},
            {"required", json::array({"remote_path", "local_path"})}}},
          {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false}, {"openWorldHint", true}}}});
+    tools.push_back(
+        {{"name", local_name("files")},
+         {"title", "List files on the MCP proxy server"},
+         {"description",
+          "List the files in this client's directory on the machine running the remote MCP servers: what was "
+          "uploaded with proxy__upload and what remote tools wrote there. Gives the absolute directory path, and "
+          "for each entry its relative path, type, size and modification time (UTC); the paths can be passed to "
+          "proxy__download or, joined to the directory, to the remote tools."},
+         {"inputSchema",
+          {{"type", "object"},
+           {"properties",
+            {{"remote_path",
+              {{"type", "string"},
+               {"description", "Subdirectory to list, relative or absolute inside the client's directory "
+                               "(default: all of it)"}}},
+             {"recursive",
+              {{"type", "boolean"}, {"description", "Include subdirectories' contents (default: true)"}}}}}}},
+         {"annotations", {{"readOnlyHint", true}, {"openWorldHint", true}}}});
     return tools;
 }
 
@@ -417,6 +435,7 @@ json ProxyClient::do_tools_call(const json& params) {
     if (opt_.local_tools && name == local_name("status")) return tool_status();
     if (opt_.local_tools && name == local_name("upload")) return tool_upload(args);
     if (opt_.local_tools && name == local_name("download")) return tool_download(args);
+    if (opt_.local_tools && name == local_name("files")) return tool_files(args);
 
     auto route = find_route(true, name);
     if (!route) throw RpcError(rpc::InvalidParams, "unknown tool: " + name);
@@ -609,6 +628,42 @@ json ProxyClient::tool_download(const json& args) {
     json result = text_result("Downloaded " + d.server_path + " (" + std::to_string(d.data.size()) +
                               " bytes, sha256 " + got + ") to " + saved + ".");
     result["structuredContent"] = info;
+    return result;
+}
+
+json ProxyClient::tool_files(const json& args) {
+    std::string remote = args.contains("remote_path") && args["remote_path"].is_string()
+                             ? args["remote_path"].get<std::string>()
+                             : std::string();
+    bool recursive = !(args.contains("recursive") && args["recursive"].is_boolean() && !args["recursive"].get<bool>());
+    json r;
+    try {
+        r = api_.files(remote, recursive);
+    } catch (const std::exception& e) {
+        return text_result(std::string("cannot list the files: ") + e.what(), true);
+    }
+    const json& entries = r.contains("entries") ? r["entries"] : json::array();
+    std::ostringstream os;
+    std::string dir = r.value("root", std::string());
+    std::string sub = r.value("path", std::string());
+    if (!sub.empty() && sub != ".") dir += "/" + sub;
+    os << "Directory on the server: " << dir << "\n";
+    if (entries.empty()) {
+        os << "(empty)";
+    } else {
+        for (const auto& e : entries) {
+            bool is_dir = e.value("type", std::string()) == "directory";
+            os << (is_dir ? "[dir]  " : "       ") << e.value("path", std::string());
+            if (is_dir) os << "/";
+            else os << "  " << e.value("size", uint64_t{0}) << " bytes";
+            std::string m = e.value("modified", std::string());
+            if (!m.empty()) os << "  " << m;
+            os << "\n";
+        }
+        if (r.value("truncated", false)) os << "(list truncated)\n";
+    }
+    json result = text_result(os.str());
+    result["structuredContent"] = r;
     return result;
 }
 

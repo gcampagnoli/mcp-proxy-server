@@ -117,6 +117,10 @@ RemoteApi::Download RemoteApi::download(const std::string& remote_path) const {
     return d;
 }
 
+json RemoteApi::files(const std::string& remote_path, bool recursive) const {
+    return get("/v1/files?path=" + url_encode(remote_path) + "&recursive=" + (recursive ? "1" : "0"), 60);
+}
+
 json RemoteApi::reload(const std::optional<std::string>& server, bool restart) const {
     json body{{"restart", restart}};
     if (server) body["server"] = *server;
