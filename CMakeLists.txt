@@ -15,7 +15,13 @@ option(MCP_PROXY_USE_SYSTEM_DEPS "Use installed nlohmann_json and cpp-httplib in
 option(MCP_PROXY_STATIC "Link the executables statically (MinGW only)" ON)
 option(MCP_PROXY_BUILD_TESTS "Register the end-to-end test (needs Python 3)" ON)
 
+include(GNUInstallDirs)
 find_package(Threads REQUIRED)
+
+# Configuration directory: /etc/mcp-proxy-server for a /usr prefix,
+# <prefix>/etc/mcp-proxy-server otherwise.
+set(MCP_PROXY_CONFDIR "${CMAKE_INSTALL_FULL_SYSCONFDIR}/mcp-proxy-server" CACHE PATH
+    "Configuration directory of mcp-proxy-server")
 
 if(MCP_PROXY_WITH_TLS)
     if(MINGW AND MCP_PROXY_STATIC)
@@ -62,6 +68,7 @@ else()
 endif()
 
 add_library(mcp_common STATIC
+    src/common/crypto.cpp
     src/common/log.cpp
     src/common/process.cpp
     src/common/url.cpp
@@ -97,6 +104,10 @@ add_executable(mcp-proxy-server
     src/server/upstream.cpp
 )
 target_link_libraries(mcp-proxy-server PRIVATE mcp_common)
+if(NOT WIN32)
+    target_compile_definitions(mcp-proxy-server PRIVATE
+        MCP_PROXY_DEFAULT_CONFIG="${MCP_PROXY_CONFDIR}/mcp-proxy-server.json")
+endif()
 
 add_executable(mcp-proxy-client
     src/client/main.cpp
@@ -110,15 +121,39 @@ if(MINGW AND MCP_PROXY_STATIC)
     target_link_options(mcp-proxy-client PRIVATE -static)
 endif()
 
-install(TARGETS mcp-proxy-server mcp-proxy-client RUNTIME DESTINATION bin)
+install(TARGETS mcp-proxy-server mcp-proxy-client RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+# Administration scripts and the configuration directory (POSIX systems).
+set(MCP_PROXY_BINDIR "${CMAKE_INSTALL_FULL_BINDIR}")
+set(MCP_PROXY_SCRIPTS mcp-proxy-services mcp-proxy-keygen mcp-proxy-gen-tls)
+foreach(script IN LISTS MCP_PROXY_SCRIPTS)
+    configure_file(scripts/${script}.in ${CMAKE_CURRENT_BINARY_DIR}/${script} @ONLY
+        FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+endforeach()
+if(NOT WIN32)
+    foreach(script IN LISTS MCP_PROXY_SCRIPTS)
+        install(PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/${script} DESTINATION ${CMAKE_INSTALL_SBINDIR})
+    endforeach()
+    install(FILES etc/mcp-proxy-server.json DESTINATION ${MCP_PROXY_CONFDIR})
+    install(DIRECTORY etc/mcp-available.d DESTINATION ${MCP_PROXY_CONFDIR})
+    install(DIRECTORY DESTINATION ${MCP_PROXY_CONFDIR}/mcp-enabled.d)
+endif()
 
 if(MCP_PROXY_BUILD_TESTS)
     enable_testing()
     find_package(Python3 COMPONENTS Interpreter)
 endif()
 if(MCP_PROXY_BUILD_TESTS AND Python3_FOUND)
+    set(MCP_PROXY_TEST_ARGS)
+    if(NOT WIN32)
+        list(APPEND MCP_PROXY_TEST_ARGS --scripts-dir ${CMAKE_CURRENT_BINARY_DIR})
+    endif()
+    if(NOT MCP_PROXY_WITH_TLS)
+        list(APPEND MCP_PROXY_TEST_ARGS --no-tls)
+    endif()
     add_test(NAME e2e
         COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e_test.py
                 --server $<TARGET_FILE:mcp-proxy-server>
-                --client $<TARGET_FILE:mcp-proxy-client>)
+                --client $<TARGET_FILE:mcp-proxy-client>
+                ${MCP_PROXY_TEST_ARGS})
 endif()

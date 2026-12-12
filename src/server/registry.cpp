@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <sstream>
 #include <stdexcept>
 
 namespace mcpp {
@@ -14,11 +15,51 @@ namespace mcpp {
 
 namespace {
 
+namespace fs = std::filesystem;
+
 bool valid_server_name(const std::string& name) {
     if (name.empty() || name.size() > 48) return false;
     return std::all_of(name.begin(), name.end(), [](char c) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
     });
+}
+
+json read_json_file(const fs::path& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) throw std::runtime_error("cannot open " + path.string());
+    return json::parse(f, nullptr, true, /*ignore_comments=*/true);
+}
+
+// {"mcpServers": {...}} (or "servers") -> name/spec pairs, validated.
+std::map<std::string, json> parse_servers(const json& j, const std::string& where) {
+    std::map<std::string, json> out;
+    const char* key = j.contains("mcpServers") ? "mcpServers" : "servers";
+    if (!j.contains(key)) return out;
+    if (!j[key].is_object()) throw std::invalid_argument(where + ": '" + key + "' must be an object");
+    for (auto& [name, spec] : j[key].items()) {
+        if (!valid_server_name(name)) {
+            throw std::invalid_argument(where + ": invalid server name '" + name +
+                                        "': use 1-48 characters among A-Z a-z 0-9 _ -");
+        }
+        if (!spec.is_object()) throw std::invalid_argument(where + ": server '" + name + "' must be an object");
+        if (!spec.contains("command") && !spec.contains("url"))
+            throw std::invalid_argument(where + ": server '" + name + "' needs 'command' or 'url'");
+        out[name] = spec;
+    }
+    return out;
+}
+
+// Service files of a directory, sorted, hidden and backup files skipped.
+std::vector<fs::path> service_files(const std::string& dir) {
+    std::vector<fs::path> files;
+    std::error_code ec;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        std::string name = it->path().filename().string();
+        if (name.empty() || name[0] == '.' || it->path().extension() != ".json") continue;
+        files.push_back(it->path());
+    }
+    std::sort(files.begin(), files.end());
+    return files;
 }
 
 }  // namespace
@@ -32,36 +73,73 @@ ServerConfig parse_config(const json& j) {
         c.port = l.value("port", c.port);
     }
     c.auth_token = j.value("auth_token", std::string());
-    if (j.contains("tls")) {
-        c.tls_cert = j["tls"].value("cert", std::string());
-        c.tls_key = j["tls"].value("key", std::string());
+    if (j.contains("tls")) {  // older spelling
+        c.public_key_file = j["tls"].value("cert", std::string());
+        c.secret_key_file = j["tls"].value("key", std::string());
     }
+    c.public_key_file = j.value("public_key_file", c.public_key_file);
+    c.secret_key_file = j.value("secret_key_file", c.secret_key_file);
+    c.client_keys = j.value("client_keys", c.client_keys);
+    c.max_workers = j.value("max_workers", c.max_workers);
+    if (c.max_workers < 4 || c.max_workers > 4096) throw std::invalid_argument("max_workers must be within 4..4096");
+    c.services_dir = j.value("services_dir", std::string());
+    if (j.contains("revoked_clients")) c.revoked_clients = j["revoked_clients"].get<std::vector<std::string>>();
     c.refresh_interval_sec = j.value("refresh_interval_sec", c.refresh_interval_sec);
     c.request_timeout_ms = j.value("request_timeout_ms", c.request_timeout_ms);
     c.connect_timeout_ms = j.value("connect_timeout_ms", c.connect_timeout_ms);
+    c.servers = parse_servers(j, "main configuration");
+    return c;
+}
 
-    const char* key = j.contains("mcpServers") ? "mcpServers" : "servers";
-    if (j.contains(key)) {
-        if (!j[key].is_object()) throw std::invalid_argument(std::string("'") + key + "' must be an object");
-        for (auto& [name, spec] : j[key].items()) {
-            if (!valid_server_name(name)) {
-                throw std::invalid_argument("invalid server name '" + name +
-                                            "': use 1-48 characters among A-Z a-z 0-9 _ -");
+ServerConfig load_config_file(const std::string& path) {
+    ServerConfig c = parse_config(read_json_file(path));
+    fs::path dir = fs::absolute(fs::path(path)).parent_path();
+    auto resolve = [&](std::string& p) {
+        if (!p.empty() && fs::path(p).is_relative()) p = (dir / p).lexically_normal().string();
+    };
+    resolve(c.public_key_file);
+    resolve(c.secret_key_file);
+    resolve(c.services_dir);
+    if (c.services_dir.empty()) return c;
+
+    std::error_code ec;
+    if (!fs::is_directory(c.services_dir, ec)) {
+        log::warn("services directory ", c.services_dir, " does not exist");
+        return c;
+    }
+    for (const auto& file : service_files(c.services_dir)) {
+        std::string service = file.stem().string();
+        try {
+            if (!fs::exists(file, ec)) throw std::runtime_error("broken link");
+            auto servers = parse_servers(read_json_file(file), "service '" + service + "'");
+            if (servers.empty()) throw std::invalid_argument("no 'mcpServers' entries");
+            for (auto& [name, spec] : servers) {
+                if (c.servers.count(name)) {
+                    log::error("service '", service, "': server '", name, "' is already defined, ignored");
+                    continue;
+                }
+                c.servers[name] = spec;
             }
-            if (!spec.is_object()) throw std::invalid_argument("server '" + name + "' must be an object");
-            if (!spec.contains("command") && !spec.contains("url"))
-                throw std::invalid_argument("server '" + name + "' needs 'command' or 'url'");
-            c.servers[name] = spec;
+        } catch (const std::exception& e) {
+            log::error("service file ", file.string(), " ignored: ", e.what());
         }
     }
     return c;
 }
 
-ServerConfig load_config_file(const std::string& path) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f) throw std::runtime_error("cannot open configuration file " + path);
-    json j = json::parse(f, nullptr, true, /*ignore_comments=*/true);
-    return parse_config(j);
+std::string config_signature(const std::string& path, const std::string& services_dir) {
+    std::ostringstream os;
+    std::error_code ec;
+    os << fs::last_write_time(path, ec).time_since_epoch().count();
+    if (!services_dir.empty()) {
+        for (const auto& file : service_files(services_dir)) {
+            os << '|' << file.filename().string();
+            auto t = fs::last_write_time(file, ec);  // follows the link
+            if (!ec) os << ':' << t.time_since_epoch().count() << ':' << fs::file_size(file, ec);
+            if (fs::is_symlink(fs::symlink_status(file, ec))) os << ">" << fs::read_symlink(file, ec).string();
+        }
+    }
+    return os.str();
 }
 
 // ----------------------------------------------------------- worker pool ---
@@ -125,13 +203,12 @@ Registry::Registry(std::string config_path, ServerConfig config)
 Registry::~Registry() { shutdown(); }
 
 void Registry::start() {
-    std::error_code ec;
-    config_mtime_ = std::filesystem::last_write_time(config_path_, ec);
     ServerConfig initial;
     {
         std::lock_guard<std::mutex> lk(mu_);
         initial = config_;
     }
+    config_sig_ = config_signature(config_path_, initial.services_dir);
     apply_config(initial, std::nullopt);
     supervisor_ = std::thread([this] { supervisor_loop(); });
 }
@@ -156,6 +233,12 @@ void Registry::shutdown() {
 void Registry::bump_locked() {
     ++version_;
     changed_cv_.notify_all();
+}
+
+bool Registry::is_revoked(const std::string& client) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return std::find(config_.revoked_clients.begin(), config_.revoked_clients.end(), client) !=
+           config_.revoked_clients.end();
 }
 
 uint64_t Registry::version() const {
@@ -209,8 +292,7 @@ json Registry::call(const std::string& server, const std::string& method, const 
 void Registry::reload(const std::optional<std::string>& server, bool restart) {
     std::lock_guard<std::mutex> rl(reload_mu_);
     ServerConfig cfg = load_config_file(config_path_);
-    std::error_code ec;
-    config_mtime_ = std::filesystem::last_write_time(config_path_, ec);
+    config_sig_ = config_signature(config_path_, cfg.services_dir);
     if (server && !cfg.servers.count(*server)) throw std::invalid_argument("unknown server '" + *server + "'");
 
     std::optional<std::string> force;
@@ -280,6 +362,8 @@ void Registry::apply_config(const ServerConfig& cfg, const std::optional<std::st
             changed = true;
         }
         config_.servers = cfg.servers;
+        config_.services_dir = cfg.services_dir;
+        config_.revoked_clients = cfg.revoked_clients;
         config_.refresh_interval_sec = cfg.refresh_interval_sec;
         config_.request_timeout_ms = cfg.request_timeout_ms;
         config_.connect_timeout_ms = cfg.connect_timeout_ms;
@@ -462,14 +546,20 @@ void Registry::supervisor_loop() {
         if (now - last_watch >= std::chrono::seconds(2)) {
             last_watch = now;
             std::lock_guard<std::mutex> rl(reload_mu_);
-            std::error_code ec;
-            auto mtime = std::filesystem::last_write_time(config_path_, ec);
-            if (!ec && mtime != config_mtime_) {
-                config_mtime_ = mtime;
-                log::info("configuration file changed, reloading");
+            std::string services_dir;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                services_dir = config_.services_dir;
+            }
+            std::string sig = config_signature(config_path_, services_dir);
+            if (sig != config_sig_) {
+                log::info("configuration or enabled services changed, reloading");
                 try {
-                    apply_config(load_config_file(config_path_), std::nullopt);
+                    ServerConfig cfg = load_config_file(config_path_);
+                    config_sig_ = config_signature(config_path_, cfg.services_dir);
+                    apply_config(cfg, std::nullopt);
                 } catch (const std::exception& ex) {
+                    config_sig_ = sig;  // do not retry until the next change
                     log::error("configuration not applied: ", ex.what());
                 }
             }

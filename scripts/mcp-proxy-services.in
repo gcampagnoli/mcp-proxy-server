@@ -1,0 +1,122 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Giovanni Campagnoli
+#
+# Enables or disables MCP services of mcp-proxy-server: a service is a file
+# <name>.json in mcp-available.d (Claude "mcpServers" format); enabling it
+# links it into mcp-enabled.d. The running server notices the change within a
+# few seconds and starts or stops the MCP servers it defines.
+
+set -u
+
+confdir=${MCP_PROXY_CONFDIR:-@MCP_PROXY_CONFDIR@}
+
+usage() {
+	cat >&2 <<EOF
+usage: mcp-proxy-services [-C CONFDIR] enable SERVICE...
+       mcp-proxy-services [-C CONFDIR] disable SERVICE...
+       mcp-proxy-services [-C CONFDIR] list
+
+CONFDIR defaults to $confdir (or \$MCP_PROXY_CONFDIR).
+EOF
+	exit 2
+}
+
+while getopts C:h opt; do
+	case $opt in
+		C) confdir=$OPTARG ;;
+		*) usage ;;
+	esac
+done
+shift $((OPTIND - 1))
+[ $# -ge 1 ] || usage
+
+available=$confdir/mcp-available.d
+enabled=$confdir/mcp-enabled.d
+cmd=$1
+shift
+
+for dir in "$available" "$enabled"; do
+	if [ ! -d "$dir" ]; then
+		echo "mcp-proxy-services: missing directory $dir" >&2
+		exit 1
+	fi
+done
+
+# Accepts "name" or "name.json"; refuses paths and odd characters.
+service_name() {
+	n=${1%.json}
+	case $n in
+		'' | .* | *[!A-Za-z0-9_.@-]*)
+			echo "mcp-proxy-services: invalid service name '$1'" >&2
+			return 1
+			;;
+	esac
+	printf '%s\n' "$n"
+}
+
+rc=0
+changed=0
+case $cmd in
+	enable)
+		[ $# -ge 1 ] || usage
+		for arg in "$@"; do
+			n=$(service_name "$arg") || { rc=1; continue; }
+			if [ ! -f "$available/$n.json" ]; then
+				echo "$n: no such service in $available" >&2
+				rc=1
+			elif [ -e "$enabled/$n.json" ] || [ -L "$enabled/$n.json" ]; then
+				echo "$n: already enabled"
+			elif ln -s "../mcp-available.d/$n.json" "$enabled/$n.json"; then
+				echo "$n: enabled"
+				changed=1
+			else
+				rc=1
+			fi
+		done
+		;;
+	disable)
+		[ $# -ge 1 ] || usage
+		for arg in "$@"; do
+			n=$(service_name "$arg") || { rc=1; continue; }
+			if [ -L "$enabled/$n.json" ]; then
+				if rm -f "$enabled/$n.json"; then
+					echo "$n: disabled"
+					changed=1
+				else
+					rc=1
+				fi
+			elif [ -e "$enabled/$n.json" ]; then
+				echo "$n: $enabled/$n.json is not a link, left in place" >&2
+				rc=1
+			else
+				echo "$n: not enabled"
+			fi
+		done
+		;;
+	list)
+		for f in "$available"/*.json; do
+			[ -e "$f" ] || continue
+			n=$(basename "$f" .json)
+			if [ -e "$enabled/$n.json" ]; then state=enabled; else state=disabled; fi
+			printf '%-32s %s\n' "$n" "$state"
+		done
+		for f in "$enabled"/*.json; do
+			[ -e "$f" ] || [ -L "$f" ] || continue
+			n=$(basename "$f" .json)
+			if [ ! -e "$f" ]; then
+				printf '%-32s %s\n' "$n" "enabled, BROKEN LINK"
+			elif [ ! -L "$f" ]; then
+				printf '%-32s %s\n' "$n" "enabled (local file)"
+			fi
+		done
+		;;
+	*)
+		usage
+		;;
+esac
+
+if [ "$changed" = 1 ]; then
+	echo "mcp-proxy-server applies the change automatically within a few seconds."
+fi
+exit $rc

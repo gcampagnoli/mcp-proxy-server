@@ -13,7 +13,9 @@ namespace mcpp {
 class RemoteApi {
 public:
     // url: "http(s)://host:port[/prefix]". Throws std::invalid_argument.
-    RemoteApi(const std::string& url, std::string token);
+    // ca_cert: PEM file trusted for the server certificate (e.g. its
+    // self-signed server.crt); insecure: skip certificate verification.
+    RemoteApi(const std::string& url, std::string token, std::string ca_cert = {}, bool insecure = false);
 
     // All of these throw std::runtime_error on transport/HTTP failures.
     json catalog(int timeout_sec = 15) const;
@@ -26,12 +28,15 @@ public:
 
 private:
     json get(const std::string& path, int timeout_sec) const;
+    void configure(void* client, int read_timeout_sec) const;
     json post(const std::string& path, const json& body, int timeout_sec) const;
 
     std::string url_;
     std::string origin_;
     std::string base_path_;
     std::string token_;
+    std::string ca_cert_;
+    bool insecure_ = false;
 };
 
 }  // namespace mcpp

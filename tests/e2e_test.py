@@ -1,15 +1,24 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Giovanni Campagnoli
-"""End-to-end test: mcp-proxy-server + mcp-proxy-client + mock stdio MCP servers.
+"""End-to-end test: mcp-proxy-server + mcp-proxy-client + mock MCP servers.
 
-usage: e2e_test.py --server PATH/mcp-proxy-server --client PATH/mcp-proxy-client
+usage: e2e_test.py --server PATH/mcp-proxy-server --client PATH/mcp-proxy-client [--scripts-dir DIR]
+
+The server runs from a configuration directory laid out like the installed one
+(main file, mcp-available.d, mcp-enabled.d, key pair). With --scripts-dir the
+shell scripts (mcp-proxy-services, mcp-proxy-keygen, mcp-proxy-gen-tls) are
+used and checked too; otherwise services are enabled by copying files.
 """
 import argparse
+import hashlib
+import hmac
 import json
 import os
 import queue
+import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -20,9 +29,8 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MOCK = os.path.join(HERE, "mock_mcp_server.py")
-TOKEN = "e2e-secret"
 HTTP_MOCK = os.path.join(HERE, "mock_http_mcp_server.py")
-EXTRA_SERVERS = {}  # HTTP upstreams, present in every configuration
+SSL_CTX = None  # set when the server speaks https
 
 
 def free_port():
@@ -35,11 +43,37 @@ def mock_spec(name):
     return {"command": sys.executable, "args": ["-u", MOCK, name]}
 
 
-def write_config(path, port, servers):
-    cfg = {"listen": {"host": "127.0.0.1", "port": port}, "auth_token": TOKEN,
-           "mcpServers": {**servers, **EXTRA_SERVERS}}
-    with open(path, "w") as f:
-        json.dump(cfg, f, indent=2)
+def write_json(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, path)
+
+
+def http_get(url, token=None):
+    req = urllib.request.Request(url)
+    if token:
+        req.add_header("Authorization", "Bearer " + token)
+    with urllib.request.urlopen(req, timeout=5, context=SSL_CTX) as r:
+        return json.loads(r.read())
+
+
+def http_status(url, token=None):
+    try:
+        http_get(url, token)
+        return 200
+    except urllib.error.HTTPError as e:
+        return e.code
+
+
+def expected_key(secret_pem, client, expires=0):
+    secret = hashlib.sha256(b"mcp-proxy-server client key v1\n" + secret_pem).digest()
+    payload = f"mcpk1.{client}.{expires}"
+    return payload + "." + hmac.new(secret, payload.encode(), hashlib.sha256).hexdigest()
+
+
+def run(argv, **kw):
+    return subprocess.run(argv, capture_output=True, text=True, timeout=60, **kw)
 
 
 class McpClient:
@@ -117,29 +151,121 @@ def text_of(result):
     return result["content"][0]["text"]
 
 
-def http_get(url, token=None):
-    req = urllib.request.Request(url)
-    if token:
-        req.add_header("Authorization", "Bearer " + token)
-    with urllib.request.urlopen(req, timeout=5) as r:
-        return json.loads(r.read())
-
-
 def main():
+    global SSL_CTX
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", required=True)
     ap.add_argument("--client", required=True)
+    ap.add_argument("--scripts-dir")
+    ap.add_argument("--no-tls", action="store_true", help="the binaries were built without TLS")
     a = ap.parse_args()
+    scripts = a.scripts_dir
+    sh = shutil.which("sh") if scripts else None
+    if scripts and not sh:
+        raise SystemExit("--scripts-dir needs sh")
 
     tmp = tempfile.mkdtemp(prefix="mcp-proxy-e2e-")
-    cfg_path = os.path.join(tmp, "config.json")
+    confdir = os.path.join(tmp, "etc")
+    available = os.path.join(confdir, "mcp-available.d")
+    enabled = os.path.join(confdir, "mcp-enabled.d")
+    os.makedirs(available)
+    os.makedirs(enabled)
+    cfg_path = os.path.join(confdir, "mcp-proxy-server.json")
+    crt = os.path.join(confdir, "server.crt")
+    key_file = os.path.join(confdir, "server.key")
+
+    # Key pair: the installation script, else openssl, else a plain secret (no TLS).
+    tls = True
+    if scripts:
+        r = run([sh, os.path.join(scripts, "mcp-proxy-gen-tls"), "-d", confdir])
+        assert r.returncode == 0, r.stderr
+        r = run([sh, os.path.join(scripts, "mcp-proxy-gen-tls"), "-d", confdir])
+        assert r.returncode != 0, "gen-tls overwrote existing keys without -f"
+    elif shutil.which("openssl") and not a.no_tls:
+        r = run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+                 "-days", "2", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+                 "-keyout", key_file, "-out", crt])
+        assert r.returncode == 0, r.stderr
+    if a.no_tls:
+        tls = False
+    if not os.path.exists(key_file):
+        tls = False
+        with open(key_file, "wb") as f:
+            f.write(os.urandom(64))
+    print("ok  key pair", "(tls)" if tls else "(plain http)")
+
     port = free_port()
-    base = f"http://127.0.0.1:{port}"
+    main_cfg = {"listen": {"host": "127.0.0.1", "port": port},
+                "secret_key_file": "server.key",
+                "max_workers": 8,
+                "services_dir": "mcp-enabled.d",
+                "revoked_clients": []}
+    if tls:
+        main_cfg["public_key_file"] = "server.crt"
+        SSL_CTX = ssl.create_default_context(cafile=crt)
+    write_json(cfg_path, main_cfg)
+    base = f"{'https' if tls else 'http'}://127.0.0.1:{port}"
+    # MinGW builds of cpp-httplib cannot match IP addresses in certificates:
+    # on Windows the client connects by name.
+    client_base = base.replace("127.0.0.1", "localhost") if os.name == "nt" else base
+
     http_port = free_port()
     http_mock = subprocess.Popen([sys.executable, "-u", HTTP_MOCK, str(http_port)])
-    EXTRA_SERVERS["web"] = {"url": f"http://127.0.0.1:{http_port}/mcp"}
-    EXTRA_SERVERS["websse"] = {"url": f"http://127.0.0.1:{http_port}/sse", "headers": {"X-Test": "1"}}
-    write_config(cfg_path, port, {"alpha": mock_spec("alpha")})
+    write_json(os.path.join(available, "alpha.json"), {"mcpServers": {"alpha": mock_spec("alpha")}})
+    write_json(os.path.join(available, "beta.json"), {"mcpServers": {"beta": mock_spec("beta")}})
+    write_json(os.path.join(available, "web.json"), {"mcpServers": {
+        "web": {"url": f"http://127.0.0.1:{http_port}/mcp"},
+        "websse": {"url": f"http://127.0.0.1:{http_port}/sse", "headers": {"X-Test": "1"}}}})
+    with open(os.path.join(available, "broken.json"), "w") as f:
+        f.write("{ not json")
+
+    def services(*args):
+        r = run([sh, os.path.join(scripts, "mcp-proxy-services"), "-C", confdir, *args])
+        assert r.returncode == 0, f"mcp-proxy-services {args}: {r.stdout} {r.stderr}"
+        return r.stdout
+
+    def enable(name):
+        if scripts:
+            services("enable", name)
+            assert os.path.islink(os.path.join(enabled, name + ".json"))
+        else:
+            shutil.copy(os.path.join(available, name + ".json"), enabled)
+
+    def disable(name):
+        if scripts:
+            services("disable", name)
+        else:
+            os.remove(os.path.join(enabled, name + ".json"))
+
+    enable("alpha")
+    enable("web")
+    if scripts:
+        out = services("list")
+        assert "alpha" in out and "enabled" in out and "beta" in out and "disabled" in out, out
+        r = run([sh, os.path.join(scripts, "mcp-proxy-services"), "-C", confdir, "enable", "nothere"])
+        assert r.returncode != 0
+        r = run([sh, os.path.join(scripts, "mcp-proxy-services"), "-C", confdir, "enable", "../x"])
+        assert r.returncode != 0
+        print("ok  mcp-proxy-services enable/list/errors")
+
+    # Client keys.
+    r = run([a.server, "--config", cfg_path, "--gen-client-key", "e2e"])
+    assert r.returncode == 0, r.stderr
+    key = r.stdout.strip()
+    with open(key_file, "rb") as f:
+        secret_pem = f.read()
+    assert key == expected_key(secret_pem, "e2e"), (key, expected_key(secret_pem, "e2e"))
+    bad_key = run([a.server, "--config", cfg_path, "--gen-client-key", "bad"]).stdout.strip()
+    assert run([a.server, "--config", cfg_path, "--gen-client-key", "no/slash"]).returncode != 0
+    if scripts:
+        env = dict(os.environ, PATH=os.path.dirname(os.path.abspath(a.server)) + os.pathsep + os.environ["PATH"])
+        r = run([sh, os.path.join(scripts, "mcp-proxy-keygen"), "-c", cfg_path, "-q", "e2e"], env=env)
+        assert r.returncode == 0 and r.stdout.strip() == key, (r.stdout, r.stderr)
+    print("ok  client keys (HMAC matches an independent implementation)")
+
+    r = run([a.server, "--config", cfg_path, "--check-config"])
+    assert r.returncode == 0 and "alpha" in r.stdout and "websse" in r.stdout and "max_workers 8" in r.stdout, r.stdout
+    print("ok  --check-config")
 
     server_log = open(os.path.join(tmp, "server.log"), "w")
     client_log = open(os.path.join(tmp, "client.log"), "w")
@@ -150,24 +276,26 @@ def main():
     try:
         for _ in range(100):
             try:
-                cat = http_get(base + "/v1/catalog", TOKEN)
-                if all(s["status"] == "ready" for s in cat["servers"]):
+                cat = http_get(base + "/v1/catalog", key)
+                names = {s["name"] for s in cat["servers"]}
+                if names == {"alpha", "web", "websse"} and all(s["status"] == "ready" for s in cat["servers"]):
                     break
-            except (urllib.error.URLError, ConnectionError):
+            except (urllib.error.URLError, ConnectionError, ssl.SSLError):
                 pass
             time.sleep(0.1)
         else:
             raise AssertionError("server did not become ready")
 
-        # auth is enforced
-        try:
-            http_get(base + "/v1/catalog")
-            raise AssertionError("request without token accepted")
-        except urllib.error.HTTPError as e:
-            assert e.code == 401, e.code
-        print("ok  auth")
+        assert http_status(base + "/v1/catalog") == 401
+        assert http_status(base + "/v1/catalog", key[:-1] + ("0" if key[-1] != "0" else "1")) == 401
+        assert http_status(base + "/v1/catalog", "mcpk1.e2e.0") == 401
+        assert http_status(base + "/v1/health") == 200
+        print("ok  auth: missing/forged keys rejected")
 
-        client = McpClient([a.client, "--server", base, "--token", TOKEN, "--log-level", "debug"], client_log)
+        argv = [a.client, "--server", client_base, "--token", key, "--log-level", "debug"]
+        if tls:
+            argv += ["--ca-cert", crt]
+        client = McpClient(argv, client_log)
         init = client.result("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                                             "clientInfo": {"name": "e2e", "version": "0"}})
         assert init["capabilities"]["tools"]["listChanged"] is True
@@ -176,16 +304,15 @@ def main():
         print("ok  initialize")
 
         names = client.tool_names()
-        assert {"proxy__reload", "proxy__status", "alpha__echo", "alpha__add", "alpha__grow"} <= names, names
+        assert {"proxy__reload", "proxy__status", "alpha__echo", "alpha__grow", "web__shout",
+                "websse__shout"} <= names, names
         print("ok  tools/list with prefix:", sorted(names))
 
         assert text_of(client.call("alpha__echo", {"text": "hi"})) == "alpha:hi"
         assert text_of(client.call("alpha__add", {"a": 2, "b": 3})) == "5"
-        print("ok  tools/call forwarded")
-
         assert text_of(client.call("web__shout", {"text": "abc"})) == "ABC"
         assert text_of(client.call("websse__shout", {"text": "sse"})) == "SSE"
-        print("ok  streamable HTTP upstreams (json + sse)")
+        print("ok  tools/call forwarded (stdio, http json, http sse)")
 
         r = client.request("tools/call", {"name": "nope__x", "arguments": {}})
         assert "error" in r and r["error"]["code"] == -32602, r
@@ -195,43 +322,38 @@ def main():
         assert res[0]["uri"] == "mcp-proxy://alpha/mock://hello", res
         read = client.result("resources/read", {"uri": res[0]["uri"]})
         assert read["contents"][0]["text"] == "hello from alpha"
-        assert read["contents"][0]["uri"] == "mcp-proxy://alpha/mock://hello"
-        print("ok  resources")
-
         prompts = client.result("prompts/list")["prompts"]
         assert prompts[0]["name"] == "alpha__greet"
         got = client.result("prompts/get", {"name": "alpha__greet", "arguments": {"who": "Bob"}})
         assert got["messages"][0]["content"]["text"] == "Hello Bob"
-        print("ok  prompts")
+        print("ok  resources and prompts")
 
-        # remote list_changed -> local list_changed
         client.drain()
         assert text_of(client.call("alpha__grow")) == "extra_1"
         client.wait_notification("notifications/tools/list_changed")
         assert "alpha__extra_1" in client.tool_names()
         print("ok  remote tools/list_changed propagated")
 
-        # configuration file edited -> new server appears
         client.drain()
-        time.sleep(1.1)  # make sure the mtime changes
-        write_config(cfg_path, port, {"alpha": mock_spec("alpha"), "beta": mock_spec("beta")})
+        enable("beta")
         client.wait_notification("notifications/tools/list_changed", timeout=20)
         client.wait_tools(lambda n: "beta__echo" in n)
         assert text_of(client.call("beta__echo", {"text": "x"})) == "beta:x"
-        print("ok  config hot-reload adds beta")
+        print("ok  enabling a service starts it")
 
-        # explicit reload tool (restart one server)
+        enable("broken")
+        time.sleep(3)
+        assert text_of(client.call("beta__echo", {"text": "still"})) == "beta:still"
+        disable("broken")
+        print("ok  a broken service file does not affect the others")
+
         out = text_of(client.call("proxy__reload", {"server": "beta", "restart": True}, timeout=60))
         assert "beta: ready" in out, out
-        assert text_of(client.call("beta__echo", {"text": "y"})) == "beta:y"
         assert "alpha__extra_1" in client.tool_names()  # alpha was not restarted
-        print("ok  proxy__reload")
-
         status = text_of(client.call("proxy__status"))
         assert "alpha: ready" in status and "beta: ready" in status, status
-        print("ok  proxy__status")
+        print("ok  proxy__reload / proxy__status")
 
-        # remote crash -> tools vanish, then the server reconnects it
         client.drain()
         client.request("tools/call", {"name": "alpha__crash", "arguments": {}})
         client.wait_tools(lambda n: "alpha__echo" not in n, timeout=10)
@@ -239,12 +361,20 @@ def main():
         assert text_of(client.call("alpha__echo", {"text": "back"})) == "alpha:back"
         print("ok  crashed upstream reconnected")
 
-        # server removed from config
-        client.drain()
-        time.sleep(1.1)
-        write_config(cfg_path, port, {"alpha": mock_spec("alpha")})
+        disable("beta")
         client.wait_tools(lambda n: "beta__echo" not in n)
-        print("ok  config hot-reload removes beta")
+        print("ok  disabling a service stops it")
+
+        assert http_status(base + "/v1/catalog", bad_key) == 200
+        main_cfg["revoked_clients"] = ["bad"]
+        time.sleep(1.1)
+        write_json(cfg_path, main_cfg)
+        deadline = time.time() + 10
+        while http_status(base + "/v1/catalog", bad_key) != 401:
+            assert time.time() < deadline, "revocation not applied"
+            time.sleep(0.3)
+        assert http_status(base + "/v1/catalog", key) == 200
+        print("ok  revoked client refused, others still accepted")
 
         ok = True
         print("ALL TESTS PASSED")

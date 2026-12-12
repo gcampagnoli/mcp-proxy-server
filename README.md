@@ -77,33 +77,121 @@ e compilare dalla shell UCRT64 (o con `C:\msys64\ucrt64\bin` nel `PATH`).
 
 ## Server
 
-```powershell
-mcp-proxy-server --config mcp-proxy-server.json
+### Cartella di configurazione
+
+Su Linux l'installazione (`cmake --install`, o l'ebuild Gentoo) crea:
+
+```
+/etc/mcp-proxy-server/
+├── mcp-proxy-server.json      configurazione principale
+├── server.crt                 chiave pubblica (certificato TLS)   } create da
+├── server.key                 chiave segreta (permessi 600)       } mcp-proxy-gen-tls
+├── mcp-available.d/           servizi disponibili, un file NOME.json ciascuno
+│   ├── filesystem.json
+│   ├── fetch.json …
+└── mcp-enabled.d/             link ai servizi abilitati
+    └── filesystem.json -> ../mcp-available.d/filesystem.json
 ```
 
-Configurazione (vedi [examples/mcp-proxy-server.json](examples/mcp-proxy-server.json);
-sono ammessi commenti, la chiave `mcpServers` è compatibile con quella di Claude Desktop):
+(con un prefisso diverso da `/usr` la cartella è `<prefisso>/etc/mcp-proxy-server`;
+si cambia con `-DMCP_PROXY_CONFDIR=…`). `mcp-proxy-server` senza `--config`
+legge `/etc/mcp-proxy-server/mcp-proxy-server.json`.
+
+### Configurazione principale
+
+File JSON con commenti ammessi (modello: [etc/mcp-proxy-server.json](etc/mcp-proxy-server.json)).
+I percorsi relativi sono risolti rispetto alla cartella del file.
 
 | Chiave                  | Default       | Significato |
 |-------------------------|---------------|-------------|
-| `listen.host` / `.port` | `127.0.0.1` / `8765` | indirizzo di ascolto |
-| `auth_token`            | –             | se impostato i client devono inviare `Authorization: Bearer <token>` |
-| `tls.cert` / `tls.key`  | –             | file PEM: il server parla HTTPS |
+| `listen.host`           | `127.0.0.1`   | IP sul quale aprire il server (`0.0.0.0` = tutte le interfacce) |
+| `listen.port`           | `8765`        | porta sulla quale aprire il server |
+| `public_key_file`       | –             | certificato TLS (PEM): se presente il server parla HTTPS |
+| `secret_key_file`       | –             | chiave segreta TLS (PEM); firma anche le chiavi dei client |
+| `max_workers`           | `32`          | numero massimo di richieste servite in parallelo (thread di lavoro, 4–4096); ogni client connesso ne occupa uno con il long-poll degli aggiornamenti |
+| `services_dir`          | –             | cartella dei servizi abilitati (`mcp-enabled.d`) |
+| `revoked_clients`       | `[]`          | nomi dei client le cui chiavi vengono rifiutate |
+| `client_keys`           | `true`        | accetta le chiavi create da `mcp-proxy-keygen` |
+| `auth_token`            | –             | token condiviso accettato in aggiunta alle chiavi (sconsigliato) |
 | `refresh_interval_sec`  | `0`           | rilettura periodica delle liste (per MCP che non inviano `list_changed`) |
 | `request_timeout_ms`    | `120000`      | timeout delle chiamate inoltrate |
 | `connect_timeout_ms`    | `30000`       | timeout di initialize e delle liste |
-| `mcpServers.<nome>`     |               | `{command, args, env, cwd, disabled}` (stdio) oppure `{url, headers, disabled}` (Streamable HTTP) |
+| `mcpServers`            | –             | server definiti direttamente qui, come nei file dei servizi |
 
-I nomi dei server ammettono `A-Z a-z 0-9 _ -`. Su Windows i comandi che non
-terminano in `.exe` (es. `npx`, `uvx`, `python`) vengono lanciati tramite
-`cmd.exe /c`; ogni MCP gira in un job object, quindi alla chiusura viene
-terminato l'intero albero di processi. Il trasporto SSE legacy non è supportato.
+`listen`, chiavi e `max_workers` sono letti all'avvio; servizi abilitati,
+`revoked_clients` e timeout vengono applicati a caldo (controllo ogni 2 s).
 
-Opzioni da riga di comando: `--host`, `--port`, `--token` (o variabile
-`MCP_PROXY_TOKEN`), `--tls-cert`, `--tls-key`, `--log-level debug|info|warn|error`.
+### Servizi: mcp-available.d e mcp-enabled.d
 
-> Se il server ascolta su un indirizzo diverso da localhost, impostare
-> `auth_token` e preferibilmente TLS: chi raggiunge la porta può usare tutti i tool.
+Ogni servizio è un file `NOME.json` in `mcp-available.d` con la struttura JSON
+di Claude (`claude_desktop_config.json`); un file può definire anche più server:
+
+```json
+{
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/srv/mcp/files"],
+      "env": { "VAR": "valore" }
+    }
+  }
+}
+```
+
+Un server stdio ha `command`, `args`, `env`, `cwd`; uno Streamable HTTP ha `url`
+e `headers`; `"disabled": true` lo esclude. I nomi dei server (le chiavi di
+`mcpServers`, che diventano i prefissi dei tool) ammettono `A-Z a-z 0-9 _ -`.
+
+```sh
+mcp-proxy-services list                     # servizi disponibili e stato
+mcp-proxy-services enable filesystem git    # crea i link in mcp-enabled.d
+mcp-proxy-services disable git              # rimuove il link
+```
+
+Il server in esecuzione avvia o ferma i server MCP entro pochi secondi. Un file
+di servizio non valido viene segnalato nel log e ignorato senza toccare gli
+altri; `mcp-proxy-server --check-config` mostra la configurazione risultante.
+Opzione `-C CARTELLA` (o `MCP_PROXY_CONFDIR`) per una cartella diversa.
+
+### Chiavi
+
+`mcp-proxy-gen-tls` crea `server.crt` (pubblica, autofirmata, valida 10 anni,
+con nome host, `localhost` e IP locali come subjectAltName) e `server.key`
+(segreta). Opzioni: `-d CARTELLA`, `-D GIORNI`, `-s DNS:nome,IP:indirizzo`
+per nomi aggiuntivi, `-f` per sostituire le chiavi esistenti.
+
+`mcp-proxy-keygen CLIENT` genera una chiave valida per un client:
+
+```sh
+mcp-proxy-keygen -d 365 laptop-mario
+```
+
+stampa la chiave (`mcpk1.laptop-mario.<scadenza>.<firma>`) e un esempio di
+configurazione del client; con `-q` stampa solo la chiave. La chiave è firmata
+(HMAC-SHA-256) con un segreto derivato da `server.key`: il server la verifica
+senza archivio. Per revocare un client si aggiunge il nome a `revoked_clients`;
+rigenerare `server.key` (`mcp-proxy-gen-tls -f`) revoca tutte le chiavi.
+Equivalente: `mcp-proxy-server --gen-client-key NOME [--days N]`.
+
+### Esecuzione
+
+```sh
+mcp-proxy-server                       # usa /etc/mcp-proxy-server/mcp-proxy-server.json
+mcp-proxy-server --config altro.json --log-level debug
+```
+
+Opzioni: `--config`, `--host`, `--port`, `--token` (o `MCP_PROXY_TOKEN`),
+`--gen-client-key NOME`, `--days N`, `--check-config`,
+`--log-level debug|info|warn|error`.
+
+Su Windows i comandi che non terminano in `.exe` (es. `npx`, `uvx`, `python`)
+vengono lanciati tramite `cmd.exe /c`; ogni MCP gira in un job object, quindi
+alla chiusura viene terminato l'intero albero di processi. Il trasporto SSE
+legacy non è supportato.
+
+> Senza `secret_key_file` né `auth_token` il server non chiede autenticazione:
+> chi raggiunge la porta può usare tutti i tool. Senza `public_key_file` le
+> chiavi viaggiano in chiaro.
 
 ### API HTTP
 
@@ -118,8 +206,13 @@ Opzioni da riga di comando: `--host`, `--port`, `--token` (o variabile
 ## Client
 
 ```powershell
-mcp-proxy-client --server http://host-remoto:8765 --token change-me
+mcp-proxy-client --server https://host-remoto:8765 --ca-cert server.crt --token mcpk1.laptop-mario.0.…
 ```
+
+`server.crt` è il certificato pubblico del server (copiarlo dal server, non è
+segreto). Il nome usato in `--server` deve comparire nel certificato (vedi
+`mcp-proxy-gen-tls -s`). Nelle build Windows (MinGW) cpp-httplib non verifica
+gli indirizzi IP nel certificato: collegarsi per nome host.
 
 Esempio per Claude Desktop (`claude_desktop_config.json`) o `.mcp.json` di Claude Code:
 
@@ -128,16 +221,17 @@ Esempio per Claude Desktop (`claude_desktop_config.json`) o `.mcp.json` di Claud
   "mcpServers": {
     "remote": {
       "command": "C:\\tools\\mcp-proxy-client.exe",
-      "args": ["--server", "https://host-remoto:8765"],
-      "env": { "MCP_PROXY_TOKEN": "change-me" }
+      "args": ["--server", "https://host-remoto:8765", "--ca-cert", "C:\\tools\\server.crt"],
+      "env": { "MCP_PROXY_TOKEN": "mcpk1.laptop-mario.0.…" }
     }
   }
 }
 ```
 
 Opzioni: `--server URL` (o `MCP_PROXY_URL`; l'URL può contenere un prefisso di
-percorso se il server è dietro un reverse proxy), `--token` (o
-`MCP_PROXY_TOKEN`), `--separator`, `--local-prefix`, `--no-local-tools`,
+percorso se il server è dietro un reverse proxy), `--token` (chiave del client
+o token condiviso, o `MCP_PROXY_TOKEN`), `--ca-cert FILE`, `--insecure` (nessuna
+verifica del certificato), `--separator`, `--local-prefix`, `--no-local-tools`,
 `--timeout-ms`, `--log-level`. I log vanno su stderr; stdout è riservato al
 protocollo MCP.
 
@@ -148,15 +242,19 @@ Gli errori di trasporto in `tools/call` vengono restituiti come risultato con
 
 ## Test
 
-`tests/e2e_test.py` avvia server, client, due MCP stdio finti
-(`tests/mock_mcp_server.py`) e un MCP Streamable HTTP finto
-(`tests/mock_http_mcp_server.py`), e verifica: autenticazione, prefissi,
-inoltro di tool/resource/prompt, trasporto HTTP (JSON e SSE), propagazione di
-`list_changed`, hot-reload della configurazione, `proxy__reload`,
-`proxy__status`, riconnessione dopo il crash di un MCP remoto.
+`tests/e2e_test.py` prepara una cartella di configurazione come quella
+installata, avvia server, client, MCP stdio finti (`tests/mock_mcp_server.py`)
+e un MCP Streamable HTTP finto (`tests/mock_http_mcp_server.py`), e verifica:
+chiavi client (anche contro un'implementazione HMAC indipendente), chiavi
+false o mancanti rifiutate, revoca, TLS, `--check-config`, prefissi, inoltro di
+tool/resource/prompt, trasporto HTTP (JSON e SSE), propagazione di
+`list_changed`, abilitazione e disabilitazione dei servizi, file di servizio
+non valido, `proxy__reload`, `proxy__status`, riconnessione dopo un crash.
+Con `--scripts-dir` (impostato da `ctest` su Linux) usa anche gli script
+`mcp-proxy-services`, `mcp-proxy-keygen` e `mcp-proxy-gen-tls`.
 
-```powershell
-python tests/e2e_test.py --server build/mcp-proxy-server.exe --client build/mcp-proxy-client.exe
+```sh
+ctest --test-dir build --output-on-failure
 ```
 
 ## Licenza
@@ -173,7 +271,10 @@ di quelle che mette a disposizione di altri tramite rete (ad esempio un
 
 ```
 src/common/   JSON-RPC, log, URL, processi figli (Win32 job object / POSIX fork)
-src/server/   upstream stdio/HTTP, registry con versioni e hot-reload, API HTTP
+src/server/   upstream stdio/HTTP, registry con versioni e hot-reload, API HTTP, chiavi
+src/common/crypto.*  SHA-256/HMAC e chiavi dei client
+scripts/      mcp-proxy-services, mcp-proxy-keygen, mcp-proxy-gen-tls
+etc/          configurazione installata e servizi d'esempio
 src/client/   client dell'API, server MCP stdio con prefissi e notifiche
 tests/        test end-to-end e MCP finti
 ```

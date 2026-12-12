@@ -26,7 +26,9 @@ void usage() {
     std::cerr << "mcp-proxy-client " MCP_PROXY_VERSION "\n\n"
                  "Usage: mcp-proxy-client --server URL [options]\n\n"
                  "  --server URL        mcp-proxy-server address, e.g. http://host:8765 (or env MCP_PROXY_URL)\n"
-                 "  --token TOKEN       bearer token (or env MCP_PROXY_TOKEN)\n"
+                 "  --token KEY         client key from mcp-proxy-keygen, or shared token (or env MCP_PROXY_TOKEN)\n"
+                 "  --ca-cert FILE      trust this PEM certificate for https (e.g. the server's server.crt)\n"
+                 "  --insecure          do not verify the https certificate\n"
                  "  --separator SEP     between server name and tool name (default: __)\n"
                  "  --local-prefix P    name prefix of the reload/status tools (default: proxy)\n"
                  "  --no-local-tools    do not expose the reload/status tools\n"
@@ -46,7 +48,8 @@ int main(int argc, char** argv) {
 #endif
     std::ios::sync_with_stdio(false);
 
-    std::string url, token;
+    std::string url, token, ca_cert;
+    bool insecure = false;
     if (const char* e = std::getenv("MCP_PROXY_URL")) url = e;
     if (const char* e = std::getenv("MCP_PROXY_TOKEN")) token = e;
     ClientOptions opt;
@@ -61,6 +64,8 @@ int main(int argc, char** argv) {
         };
         if (a == "--server" || a == "-s") url = next();
         else if (a == "--token") token = next();
+        else if (a == "--ca-cert") ca_cert = next();
+        else if (a == "--insecure") insecure = true;
         else if (a == "--separator") opt.separator = next();
         else if (a == "--local-prefix") opt.local_prefix = next();
         else if (a == "--no-local-tools") opt.local_tools = false;
@@ -93,7 +98,7 @@ int main(int argc, char** argv) {
     int rc;
     try {
         // Never destroyed: detached threads keep using it until _Exit.
-        auto* client = new ProxyClient(RemoteApi(url, token), opt);
+        auto* client = new ProxyClient(RemoteApi(url, token, ca_cert, insecure), opt);
         rc = client->run();
     } catch (const std::exception& e) {
         log::error(e.what());

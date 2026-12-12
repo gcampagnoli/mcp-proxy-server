@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "remote-docs": {
+      "url": "https://mcp.example.com/mcp",
+      "headers": { "Authorization": "Bearer CHANGE-ME" }
+    }
+  }
+}

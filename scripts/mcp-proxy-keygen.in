@@ -1,0 +1,68 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Giovanni Campagnoli
+#
+# Prints a key valid for one client of mcp-proxy-server. The key is signed with
+# the server's secret_key_file, so it must run where that file is readable
+# (normally as root). Revoke a single client by adding its name to
+# "revoked_clients" in the main configuration; replacing the secret key
+# (mcp-proxy-gen-tls --force) revokes every key.
+
+set -u
+
+config=${MCP_PROXY_CONFIG:-@MCP_PROXY_CONFDIR@/mcp-proxy-server.json}
+server=@MCP_PROXY_BINDIR@/mcp-proxy-server
+days=0
+quiet=0
+
+usage() {
+	cat >&2 <<EOF
+usage: mcp-proxy-keygen [-c CONFIG] [-d DAYS] [-q] CLIENT
+
+  CLIENT     client name: 1-64 characters among A-Z a-z 0-9 _ - @
+  -c CONFIG  main configuration (default: $config)
+  -d DAYS    validity in days (default: 0 = no expiry)
+  -q         print only the key
+EOF
+	exit 2
+}
+
+while getopts c:d:qh opt; do
+	case $opt in
+		c) config=$OPTARG ;;
+		d) days=$OPTARG ;;
+		q) quiet=1 ;;
+		*) usage ;;
+	esac
+done
+shift $((OPTIND - 1))
+[ $# -eq 1 ] || usage
+case $days in '' | *[!0-9]*) echo "mcp-proxy-keygen: DAYS must be a number" >&2; exit 2 ;; esac
+[ -x "$server" ] || server=mcp-proxy-server
+
+key=$("$server" --config "$config" --gen-client-key "$1" --days "$days") || exit 1
+if [ "$quiet" = 1 ]; then
+	printf '%s\n' "$key"
+	exit 0
+fi
+
+confdir=$(dirname "$config")
+if [ "$days" = 0 ]; then validity="no expiry"; else validity="$days days"; fi
+cat <<EOF
+Client key for '$1' ($validity):
+
+  $key
+
+On the client machine (copy $confdir/server.crt there if the server
+certificate is self-signed):
+
+  mcp-proxy-client --server https://$(hostname -f 2>/dev/null || hostname):PORT --ca-cert server.crt --token $key
+
+or, in the mcpServers section of an MCP host:
+
+  "remote": {
+    "command": "mcp-proxy-client",
+    "args": ["--server", "https://HOST:PORT", "--ca-cert", "/path/to/server.crt"],
+    "env": { "MCP_PROXY_TOKEN": "$key" }
+  }
+EOF

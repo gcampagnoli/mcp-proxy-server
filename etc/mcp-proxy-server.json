@@ -1,0 +1,31 @@
+{
+  // mcp-proxy-server main configuration. Relative paths are resolved against
+  // this directory. Changes to the services are applied while the server runs;
+  // listen, keys and max_workers are read at startup.
+
+  // Address and port the server listens on.
+  "listen": { "host": "0.0.0.0", "port": 8765 },
+
+  // TLS key pair, created at installation by mcp-proxy-gen-tls.
+  // public_key_file: certificate given to clients (--ca-cert).
+  // secret_key_file: private key; it also signs the client keys made with
+  // mcp-proxy-keygen. Remove public_key_file to serve plain HTTP.
+  "public_key_file": "server.crt",
+  "secret_key_file": "server.key",
+
+  // Maximum number of requests served in parallel (worker threads, 4-4096).
+  // Every connected mcp-proxy-client keeps one of them busy with its update poll.
+  "max_workers": 32,
+
+  // Enabled services: links made by "mcp-proxy-services enable NAME" from
+  // mcp-available.d/NAME.json; each file uses the Claude "mcpServers" format.
+  "services_dir": "mcp-enabled.d",
+
+  // Clients whose keys are refused (names given to mcp-proxy-keygen).
+  "revoked_clients": [],
+
+  // Re-read the tool lists every N seconds (0 = only on list_changed / reload).
+  "refresh_interval_sec": 0,
+  "request_timeout_ms": 120000,
+  "connect_timeout_ms": 30000
+}

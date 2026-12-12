@@ -27,18 +27,27 @@ namespace mcpp {
 struct ServerConfig {
     std::string host = "127.0.0.1";
     int port = 8765;
-    std::string auth_token;
-    std::string tls_cert;
-    std::string tls_key;
+    std::string auth_token;       // optional shared bearer token
+    std::string public_key_file;  // TLS certificate (PEM); empty = plain HTTP
+    std::string secret_key_file;  // TLS private key (PEM); also signs the client keys
+    bool client_keys = true;      // accept keys made by --gen-client-key
+    int max_workers = 32;         // requests served in parallel
+    std::string services_dir;     // directory of enabled service files (Claude JSON)
+    std::vector<std::string> revoked_clients;
     int refresh_interval_sec = 0;  // 0 = only refresh on list_changed / reload
     int request_timeout_ms = 120000;
     int connect_timeout_ms = 30000;
     std::map<std::string, json> servers;  // name -> spec
 };
 
-// Throws std::invalid_argument / json errors on a bad file.
+// Parses the main configuration. Throws std::invalid_argument / json errors.
 ServerConfig parse_config(const json& j);
+// Loads the main file, resolves relative paths against its directory and
+// adds the servers of every *.json file in services_dir ({"mcpServers": {...}},
+// the Claude Desktop format). A broken service file is logged and skipped.
 ServerConfig load_config_file(const std::string& path);
+// Changes whenever the main file or the set/contents of the service files change.
+std::string config_signature(const std::string& path, const std::string& services_dir);
 
 class WorkerPool {
 public:
@@ -71,6 +80,7 @@ public:
 
     json catalog() const;
     uint64_t version() const;
+    bool is_revoked(const std::string& client) const;
     // Returns as soon as the version differs from `since`, or at the timeout.
     uint64_t wait_for_change(uint64_t since, Millis timeout);
 
@@ -113,7 +123,7 @@ private:
     void stop_later(std::shared_ptr<Upstream> up);
 
     std::string config_path_;
-    std::filesystem::file_time_type config_mtime_{};
+    std::string config_sig_;
 
     mutable std::mutex mu_;
     std::condition_variable changed_cv_;

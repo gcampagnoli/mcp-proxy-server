@@ -12,14 +12,6 @@ namespace mcpp {
 
 namespace {
 
-std::unique_ptr<httplib::Client> make_client(const std::string& origin, int read_timeout_sec) {
-    auto cli = std::make_unique<httplib::Client>(origin);
-    cli->set_connection_timeout(std::chrono::seconds(5));
-    cli->set_read_timeout(std::chrono::seconds(read_timeout_sec));
-    cli->set_write_timeout(std::chrono::seconds(30));
-    return cli;
-}
-
 json parse_response(const httplib::Result& res, const std::string& what) {
     if (!res) throw std::runtime_error(what + ": " + httplib::to_string(res.error()));
     if (res->status == 401) throw std::runtime_error(what + ": unauthorized (check the token)");
@@ -36,7 +28,8 @@ json parse_response(const httplib::Result& res, const std::string& what) {
 
 }  // namespace
 
-RemoteApi::RemoteApi(const std::string& url, std::string token) : url_(url), token_(std::move(token)) {
+RemoteApi::RemoteApi(const std::string& url, std::string token, std::string ca_cert, bool insecure)
+    : url_(url), token_(std::move(token)), ca_cert_(std::move(ca_cert)), insecure_(insecure) {
     SplitUrl u = split_url(url);
 #ifndef CPPHTTPLIB_OPENSSL_SUPPORT
     if (u.https) throw std::invalid_argument("this build has no HTTPS support");
@@ -45,15 +38,28 @@ RemoteApi::RemoteApi(const std::string& url, std::string token) : url_(url), tok
     base_path_ = u.path == "/" ? "" : u.path;
 }
 
+void RemoteApi::configure(void* client, int read_timeout_sec) const {
+    auto* cli = static_cast<httplib::Client*>(client);
+    cli->set_connection_timeout(std::chrono::seconds(5));
+    cli->set_read_timeout(std::chrono::seconds(read_timeout_sec));
+    cli->set_write_timeout(std::chrono::seconds(30));
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
+    if (!ca_cert_.empty()) cli->set_ca_cert_path(ca_cert_);
+    cli->enable_server_certificate_verification(!insecure_);
+#endif
+}
+
 json RemoteApi::get(const std::string& path, int timeout_sec) const {
-    auto cli = make_client(origin_, timeout_sec);
+    auto cli = std::make_unique<httplib::Client>(origin_);
+    configure(cli.get(), timeout_sec);
     httplib::Headers h;
     if (!token_.empty()) h.emplace("Authorization", "Bearer " + token_);
     return parse_response(cli->Get(join_path(base_path_, path), h), "GET " + path);
 }
 
 json RemoteApi::post(const std::string& path, const json& body, int timeout_sec) const {
-    auto cli = make_client(origin_, timeout_sec);
+    auto cli = std::make_unique<httplib::Client>(origin_);
+    configure(cli.get(), timeout_sec);
     httplib::Headers h;
     if (!token_.empty()) h.emplace("Authorization", "Bearer " + token_);
     return parse_response(cli->Post(join_path(base_path_, path), h, dump_safe(body), "application/json"),
