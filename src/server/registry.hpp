@@ -1,0 +1,130 @@
+// Registry of the remote MCP servers: owns their connections, keeps their
+// tools/resources/prompts, and bumps a version number whenever the catalog
+// changes so that clients can long-poll for updates.
+#pragma once
+
+#include "common/jsonrpc.hpp"
+#include "server/upstream.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace mcpp {
+
+struct ServerConfig {
+    std::string host = "127.0.0.1";
+    int port = 8765;
+    std::string auth_token;
+    std::string tls_cert;
+    std::string tls_key;
+    int refresh_interval_sec = 0;  // 0 = only refresh on list_changed / reload
+    int request_timeout_ms = 120000;
+    int connect_timeout_ms = 30000;
+    std::map<std::string, json> servers;  // name -> spec
+};
+
+// Throws std::invalid_argument / json errors on a bad file.
+ServerConfig parse_config(const json& j);
+ServerConfig load_config_file(const std::string& path);
+
+class WorkerPool {
+public:
+    explicit WorkerPool(size_t threads);
+    ~WorkerPool();
+    void post(std::function<void()> task);
+    void stop();
+
+private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<std::function<void()>> queue_;
+    std::vector<std::thread> threads_;
+    bool stop_ = false;
+};
+
+class Registry {
+public:
+    Registry(std::string config_path, ServerConfig config);
+    ~Registry();
+
+    void start();
+    void shutdown();
+
+    // Re-reads the configuration file. Servers whose spec changed are
+    // restarted; the others re-fetch their lists. With restart=true the
+    // selected server (or all of them, if none is given) is restarted anyway.
+    // Throws on a bad configuration or an unknown server.
+    void reload(const std::optional<std::string>& server, bool restart);
+
+    json catalog() const;
+    uint64_t version() const;
+    // Returns as soon as the version differs from `since`, or at the timeout.
+    uint64_t wait_for_change(uint64_t since, Millis timeout);
+
+    // Forwards a request to one remote server. Throws RpcError.
+    json call(const std::string& server, const std::string& method, const json& params,
+              std::optional<Millis> timeout);
+
+private:
+    using Clock = std::chrono::steady_clock;
+
+    struct Lists {
+        json tools = json::array();
+        json resources = json::array();
+        json templates = json::array();
+        json prompts = json::array();
+    };
+
+    struct Entry {
+        json spec;
+        bool disabled = false;
+        std::string status = "stopped";  // connecting | ready | error | disabled
+        std::string error;
+        std::string transport;
+        std::shared_ptr<Upstream> up;
+        uint64_t gen = 0;
+        json server_info = json::object();
+        std::string instructions;
+        Lists lists;
+        int failures = 0;
+        Clock::time_point next_retry{};
+    };
+
+    void apply_config(const ServerConfig& cfg, const std::optional<std::string>& force);
+    void connect(const std::string& name, uint64_t gen);
+    void refresh(const std::string& name, uint64_t gen);
+    void on_upstream_closed(const std::string& name, uint64_t gen);
+    Lists fetch_lists(Upstream& up);
+    void bump_locked();
+    void supervisor_loop();
+    void stop_later(std::shared_ptr<Upstream> up);
+
+    std::string config_path_;
+    std::filesystem::file_time_type config_mtime_{};
+
+    mutable std::mutex mu_;
+    std::condition_variable changed_cv_;
+    ServerConfig config_;
+    std::map<std::string, Entry> servers_;
+    uint64_t version_ = 1;
+    bool stopping_ = false;
+
+    std::mutex reload_mu_;  // serialises reloads (file watcher vs HTTP)
+    std::mutex sup_mu_;
+    std::condition_variable sup_cv_;
+    std::thread supervisor_;
+    WorkerPool pool_{8};
+};
+
+}  // namespace mcpp

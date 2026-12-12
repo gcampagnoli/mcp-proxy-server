@@ -1,0 +1,83 @@
+#include "client/remote_api.hpp"
+
+#include "common/url.hpp"
+
+#include <httplib.h>
+
+#include <stdexcept>
+
+namespace mcpp {
+
+namespace {
+
+std::unique_ptr<httplib::Client> make_client(const std::string& origin, int read_timeout_sec) {
+    auto cli = std::make_unique<httplib::Client>(origin);
+    cli->set_connection_timeout(std::chrono::seconds(5));
+    cli->set_read_timeout(std::chrono::seconds(read_timeout_sec));
+    cli->set_write_timeout(std::chrono::seconds(30));
+    return cli;
+}
+
+json parse_response(const httplib::Result& res, const std::string& what) {
+    if (!res) throw std::runtime_error(what + ": " + httplib::to_string(res.error()));
+    if (res->status == 401) throw std::runtime_error(what + ": unauthorized (check the token)");
+    json body = json::parse(res->body, nullptr, false);
+    if (res->status != 200) {
+        std::string msg = res->body.substr(0, 300);
+        if (!body.is_discarded() && body.contains("error") && body["error"].is_object())
+            msg = body["error"].value("message", msg);
+        throw std::runtime_error(what + ": HTTP " + std::to_string(res->status) + ": " + msg);
+    }
+    if (body.is_discarded()) throw std::runtime_error(what + ": invalid JSON in the response");
+    return body;
+}
+
+}  // namespace
+
+RemoteApi::RemoteApi(const std::string& url, std::string token) : url_(url), token_(std::move(token)) {
+    SplitUrl u = split_url(url);
+#ifndef CPPHTTPLIB_OPENSSL_SUPPORT
+    if (u.https) throw std::invalid_argument("this build has no HTTPS support");
+#endif
+    origin_ = u.origin;
+    base_path_ = u.path == "/" ? "" : u.path;
+}
+
+json RemoteApi::get(const std::string& path, int timeout_sec) const {
+    auto cli = make_client(origin_, timeout_sec);
+    httplib::Headers h;
+    if (!token_.empty()) h.emplace("Authorization", "Bearer " + token_);
+    return parse_response(cli->Get(join_path(base_path_, path), h), "GET " + path);
+}
+
+json RemoteApi::post(const std::string& path, const json& body, int timeout_sec) const {
+    auto cli = make_client(origin_, timeout_sec);
+    httplib::Headers h;
+    if (!token_.empty()) h.emplace("Authorization", "Bearer " + token_);
+    return parse_response(cli->Post(join_path(base_path_, path), h, dump_safe(body), "application/json"),
+                          "POST " + path);
+}
+
+json RemoteApi::catalog(int timeout_sec) const { return get("/v1/catalog", timeout_sec); }
+
+uint64_t RemoteApi::wait_events(uint64_t since, int timeout_sec) const {
+    json r = get("/v1/events?since=" + std::to_string(since) + "&timeout=" + std::to_string(timeout_sec),
+                 timeout_sec + 15);
+    return r.value("version", uint64_t{0});
+}
+
+json RemoteApi::call(const std::string& server, const std::string& method, const json& params,
+                     int timeout_ms) const {
+    json body{{"server", server}, {"method", method}, {"params", params}, {"timeout_ms", timeout_ms}};
+    json r = post("/v1/call", body, timeout_ms / 1000 + 15);
+    if (r.contains("error")) throw RpcError::from_json(r["error"]);
+    return r.contains("result") ? r["result"] : json::object();
+}
+
+json RemoteApi::reload(const std::optional<std::string>& server, bool restart) const {
+    json body{{"restart", restart}};
+    if (server) body["server"] = *server;
+    return post("/v1/reload", body, 60);
+}
+
+}  // namespace mcpp
