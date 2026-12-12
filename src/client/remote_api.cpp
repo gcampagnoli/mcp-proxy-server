@@ -102,6 +102,21 @@ json RemoteApi::upload(const std::string& remote_path, const std::string& data, 
                           "upload");
 }
 
+RemoteApi::Download RemoteApi::download(const std::string& remote_path) const {
+    auto cli = std::make_unique<httplib::Client>(origin_);
+    configure(cli.get(), 300);
+    httplib::Headers h;
+    if (!token_.empty()) h.emplace("Authorization", "Bearer " + token_);
+    auto res = cli->Get(join_path(base_path_, "/v1/download?path=" + url_encode(remote_path)), h);
+    if (!res || res->status != 200) parse_response(res, "download");  // throws with the server's message
+    if (!res || res->status != 200) throw std::runtime_error("download failed");
+    Download d;
+    d.data = std::move(res->body);
+    d.server_path = res->get_header_value("X-Server-Path");
+    d.sha256 = res->get_header_value("X-Content-SHA256");
+    return d;
+}
+
 json RemoteApi::reload(const std::optional<std::string>& server, bool restart) const {
     json body{{"restart", restart}};
     if (server) body["server"] = *server;

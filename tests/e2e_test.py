@@ -373,6 +373,36 @@ def main():
         assert up.get("isError") and "not a file" in text_of(up), up
         print("ok  proxy__upload (subdirs, overwrite, unsafe paths, size limit)")
 
+        # proxy__download: a remote tool writes into the client directory, the client fetches it
+        client_dir = client.call("proxy__upload", {"local_path": local, "overwrite": True})["structuredContent"]["clientDir"]
+        result_bytes = os.urandom(5000)
+        remote_out = os.path.join(client_dir, "out", "result.ses")
+        assert text_of(client.call("alpha__write", {"path": remote_out, "hex": result_bytes.hex()})) == "written"
+        dl_dir = os.path.join(tmp, "downloads")
+        os.makedirs(dl_dir)
+        down = client.call("proxy__download", {"remote_path": "out/result.ses", "local_path": dl_dir})
+        assert not down.get("isError"), down
+        with open(os.path.join(dl_dir, "result.ses"), "rb") as f:
+            assert f.read() == result_bytes
+        assert down["structuredContent"]["sha256"] == hashlib.sha256(result_bytes).hexdigest()
+        down = client.call("proxy__download", {"remote_path": "out/result.ses", "local_path": dl_dir})
+        assert down.get("isError") and "already exists" in text_of(down), down
+        named = os.path.join(dl_dir, "sub", "copy.ses")
+        down = client.call("proxy__download", {"remote_path": remote_out, "local_path": named})  # absolute path
+        assert not down.get("isError"), down
+        with open(named, "rb") as f:
+            assert f.read() == result_bytes
+        for bad, why in (("../e2e2/x", "invalid 'path'"), (cfg_path, "can be downloaded"),
+                         ("out/missing.ses", "no such file")):
+            down = client.call("proxy__download", {"remote_path": bad, "local_path": os.path.join(dl_dir, "bad")})
+            assert down.get("isError") and why in text_of(down), (bad, down)
+        if os.name != "nt":
+            os.symlink(cfg_path, os.path.join(client_dir, "escape.json"))
+            down = client.call("proxy__download", {"remote_path": "escape.json", "local_path": os.path.join(dl_dir, "e")})
+            assert down.get("isError") and "can be downloaded" in text_of(down), down
+        assert not os.path.exists(os.path.join(dl_dir, "bad"))
+        print("ok  proxy__download (relative/absolute, overwrite, outside paths, symlink escape)")
+
         client.drain()
         assert text_of(client.call("alpha__grow")) == "extra_1"
         client.wait_notification("notifications/tools/list_changed")

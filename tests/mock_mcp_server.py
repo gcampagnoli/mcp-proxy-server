@@ -26,6 +26,8 @@ def tools():
          "inputSchema": {"type": "object", "properties": {"a": {"type": "number"}, "b": {"type": "number"}}}},
         {"name": "grow", "description": "Add a new tool at runtime", "inputSchema": {"type": "object"}},
         {"name": "crash", "description": "Exit the process", "inputSchema": {"type": "object"}},
+        {"name": "write", "description": "Write hex data to a file",
+         "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}, "hex": {"type": "string"}}}},
         {"name": "cat", "description": "Return the contents of a file (hex)",
          "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}}}},
     ]
@@ -62,6 +64,12 @@ def handle(msg):
             send({"jsonrpc": "2.0", "id": mid, "result": result})
             send({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
             return
+        elif name == "write":
+            import os
+            os.makedirs(os.path.dirname(args["path"]), exist_ok=True)
+            with open(args["path"], "wb") as f:
+                f.write(bytes.fromhex(args["hex"]))
+            result = text("written")
         elif name == "cat":
             with open(args["path"], "rb") as f:
                 result = text(f.read().hex())

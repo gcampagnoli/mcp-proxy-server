@@ -22,9 +22,11 @@
   "services_dir": "mcp-enabled.d",
 
   // Files uploaded by the clients (proxy__upload tool) are stored in
-  // <upload_dir>/<client name>/; remove the line to refuse uploads.
+  // <upload_dir>/<client name>/; proxy__download serves files of that same
+  // directory only. Remove the line to disable both.
   "upload_dir": "@MCP_PROXY_UPLOAD_DIR@",
   "max_upload_mb": 100,
+  "max_download_mb": 100,
 
   // Clients whose keys are refused (names given to mcp-proxy-keygen).
   "revoked_clients": [],

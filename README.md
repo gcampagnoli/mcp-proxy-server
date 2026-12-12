@@ -55,6 +55,13 @@ Il client esporta inoltre due tool propri:
   da questo computer al server (in `upload_dir/<nome client>/remote_path`) e
   restituisce il percorso assoluto sul server, da passare ai tool degli MCP
   remoti (che non vedono i file locali del client).
+- **`proxy__download`** `{remote_path, local_path, overwrite?}` – scarica sul
+  computer locale un file della cartella del client sul server
+  (`upload_dir/<nome client>/`, restituita da `proxy__upload` come `clientDir`):
+  per recuperare l'output di un tool remoto, fargli scrivere il file in quella
+  cartella. `remote_path` è relativo alla cartella o un percorso assoluto al suo
+  interno; `local_path` è un file o una cartella esistente. Il contenuto è
+  verificato con sha256.
 
 (prefisso modificabile con `--local-prefix`, disattivabili con `--no-local-tools`).
 
@@ -120,6 +127,7 @@ I percorsi relativi sono risolti rispetto alla cartella del file.
 | `revoked_clients`       | `[]`          | nomi dei client le cui chiavi vengono rifiutate |
 | `upload_dir`            | –             | cartella dei file caricati con `proxy__upload`, una sottocartella per client (installata: `/var/lib/mcp-proxy-server/uploads`); assente = upload rifiutati |
 | `max_upload_mb`         | `100`         | dimensione massima di un file caricato |
+| `max_download_mb`       | `100`         | dimensione massima di un file scaricato |
 | `client_keys`           | `true`        | accetta le chiavi create da `mcp-proxy-keygen` |
 | `auth_token`            | –             | token condiviso accettato in aggiunta alle chiavi (sconsigliato) |
 | `refresh_interval_sec`  | `0`           | rilettura periodica delle liste (per MCP che non inviano `list_changed`) |
@@ -224,6 +232,7 @@ legacy non è supportato.
 | `GET /v1/events` | `?since=N&timeout=S` (max 60) | `{version}` appena la versione è diversa da `N`, o allo scadere |
 | `POST /v1/call` | `{server, method, params, timeout_ms?}` – metodi: `tools/call`, `resources/read`, `prompts/get`, `completion/complete`, `ping` | `{result}` oppure `{error:{code,message,data}}` |
 | `POST /v1/upload` | `?path=REL&overwrite=0\|1`, corpo = contenuto del file | `{path, relativePath, client, size, sha256}`; 400 percorso non valido, 403 upload disattivati, 409 file esistente, 413 troppo grande |
+| `GET /v1/download` | `?path=REL\|ASSOLUTO` (solo dentro `upload_dir/<client>`, anche seguendo i link) | contenuto del file, header `X-Server-Path` e `X-Content-SHA256`; 400/403 percorso non valido o esterno, 404 inesistente, 413 troppo grande |
 | `POST /v1/reload` | `{server?, restart?}` | `{version}` |
 
 ## Client
@@ -274,7 +283,9 @@ tool/resource/prompt, trasporto HTTP (JSON e SSE), propagazione di
 `list_changed`, abilitazione e disabilitazione dei servizi, file di servizio
 non valido, `proxy__reload`, `proxy__status`, `proxy__upload` (sottocartelle,
 sovrascrittura, percorsi non sicuri, limite di dimensione, lettura del file da
-parte di un tool remoto), riconnessione dopo un crash.
+parte di un tool remoto), `proxy__download` (file scritto da un tool remoto,
+percorsi relativi e assoluti, sovrascrittura, percorsi esterni, fuga tramite
+symlink), riconnessione dopo un crash.
 Con `--scripts-dir` (impostato da `ctest` su Linux) usa anche gli script
 `mcp-proxy-services`, `mcp-proxy-keygen` e `mcp-proxy-gen-tls`.
 

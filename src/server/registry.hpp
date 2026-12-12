@@ -36,6 +36,7 @@ struct ServerConfig {
     std::vector<std::string> revoked_clients;
     std::string upload_dir;        // files uploaded by clients, in <upload_dir>/<client>/; empty = off
     int max_upload_mb = 100;       // largest accepted upload
+    int max_download_mb = 100;     // largest file served by /v1/download
     int refresh_interval_sec = 0;  // 0 = only refresh on list_changed / reload
     int request_timeout_ms = 120000;
     int connect_timeout_ms = 30000;

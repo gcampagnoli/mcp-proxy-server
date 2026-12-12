@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Giovanni Campagnoli
 #include "client/proxy_client.hpp"
 
+#include "common/crypto.hpp"
 #include "common/log.hpp"
 
 #include <chrono>
@@ -112,6 +113,28 @@ json ProxyClient::local_tool_defs() const {
              {"overwrite",
               {{"type", "boolean"}, {"description", "Replace an existing file with the same name (default: false)"}}}}},
            {"required", json::array({"local_path"})}}},
+         {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false}, {"openWorldHint", true}}}});
+    tools.push_back(
+        {{"name", local_name("download")},
+         {"title", "Download a file from the MCP proxy server"},
+         {"description",
+          "Download a file from this client's directory on the machine running the remote MCP servers (the "
+          "directory where proxy__upload stores files, reported as clientDir) to this computer. To fetch the "
+          "output of a remote tool, have the tool write it inside that directory first. remote_path is relative "
+          "to that directory or an absolute server path inside it."},
+         {"inputSchema",
+          {{"type", "object"},
+           {"properties",
+            {{"remote_path",
+              {{"type", "string"},
+               {"description", "File on the server: relative to this client's directory, or an absolute path in it"}}},
+             {"local_path",
+              {{"type", "string"},
+               {"description", "Destination on this computer: a file path, or an existing directory to keep the "
+                               "file name"}}},
+             {"overwrite",
+              {{"type", "boolean"}, {"description", "Replace an existing local file (default: false)"}}}}},
+           {"required", json::array({"remote_path", "local_path"})}}},
          {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false}, {"openWorldHint", true}}}});
     return tools;
 }
@@ -393,6 +416,7 @@ json ProxyClient::do_tools_call(const json& params) {
     if (opt_.local_tools && name == local_name("reload")) return tool_reload(args);
     if (opt_.local_tools && name == local_name("status")) return tool_status();
     if (opt_.local_tools && name == local_name("upload")) return tool_upload(args);
+    if (opt_.local_tools && name == local_name("download")) return tool_download(args);
 
     auto route = find_route(true, name);
     if (!route) throw RpcError(rpc::InvalidParams, "unknown tool: " + name);
@@ -523,9 +547,68 @@ json ProxyClient::tool_upload(const json& args) {
     std::ostringstream os;
     os << "Uploaded " << local << " (" << r.value("size", uint64_t{0}) << " bytes, sha256 "
        << r.value("sha256", std::string()) << ").\nPath on the server: " << r.value("path", std::string())
-       << "\nUse this path in the tools of the remote MCP servers.";
+       << "\nUse this path in the tools of the remote MCP servers. Files they write in "
+       << r.value("clientDir", std::string()) << " can be fetched with " << local_name("download") << ".";
     json result = text_result(os.str());
     result["structuredContent"] = r;
+    return result;
+}
+
+json ProxyClient::tool_download(const json& args) {
+    namespace fs = std::filesystem;
+    auto str = [&](const char* k) {
+        return args.contains(k) && args[k].is_string() ? args[k].get<std::string>() : std::string();
+    };
+    const std::string remote = str("remote_path");
+    const std::string local = str("local_path");
+    if (remote.empty() || local.empty()) return text_result("remote_path and local_path are required", true);
+    bool overwrite = args.contains("overwrite") && args["overwrite"].is_boolean() && args["overwrite"].get<bool>();
+
+    std::error_code ec;
+    fs::path target = fs::u8path(local);
+    if (fs::is_directory(target, ec)) {
+        std::string name = remote;
+        size_t slash = name.find_last_of("/\\");
+        if (slash != std::string::npos) name = name.substr(slash + 1);
+        if (name.empty()) return text_result("remote_path has no file name", true);
+        target /= fs::u8path(name);
+    }
+    if (fs::exists(target, ec) && !overwrite)
+        return text_result(target.u8string() + " already exists on this computer (set overwrite)", true);
+
+    RemoteApi::Download d;
+    try {
+        d = api_.download(remote);
+    } catch (const std::exception& e) {
+        return text_result(std::string("download failed: ") + e.what(), true);
+    }
+    auto digest = sha256(d.data);
+    std::string got = to_hex(std::string(reinterpret_cast<const char*>(digest.data()), digest.size()));
+    if (!d.sha256.empty() && d.sha256 != got) return text_result("download corrupted: sha256 mismatch", true);
+
+    if (target.has_parent_path()) fs::create_directories(target.parent_path(), ec);
+    fs::path tmp = target;
+    tmp += ".download-tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        out.write(d.data.data(), static_cast<std::streamsize>(d.data.size()));
+        out.close();
+        if (!out) {
+            fs::remove(tmp, ec);
+            return text_result("cannot write " + tmp.u8string(), true);
+        }
+    }
+    if (overwrite) fs::remove(target, ec);
+    fs::rename(tmp, target, ec);
+    if (ec) {
+        fs::remove(tmp, ec);
+        return text_result("cannot write " + target.u8string() + ": " + ec.message(), true);
+    }
+    std::string saved = fs::absolute(target, ec).lexically_normal().u8string();
+    json info{{"localPath", saved}, {"serverPath", d.server_path}, {"size", d.data.size()}, {"sha256", got}};
+    json result = text_result("Downloaded " + d.server_path + " (" + std::to_string(d.data.size()) +
+                              " bytes, sha256 " + got + ") to " + saved + ".");
+    result["structuredContent"] = info;
     return result;
 }
 

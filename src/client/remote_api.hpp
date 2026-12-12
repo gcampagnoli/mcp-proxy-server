@@ -27,6 +27,15 @@ public:
     // returns {path, relativePath, client, size, sha256}.
     json upload(const std::string& remote_path, const std::string& data, bool overwrite) const;
 
+    struct Download {
+        std::string data;
+        std::string server_path;
+        std::string sha256;  // as announced by the server
+    };
+    // Fetches a file of the client's directory on the server (relative path
+    // or absolute path inside it).
+    Download download(const std::string& remote_path) const;
+
     const std::string& url() const { return url_; }
 
 private:

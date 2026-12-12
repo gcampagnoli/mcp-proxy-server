@@ -16,7 +16,9 @@
 
 #include <httplib.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <csignal>
 #include <filesystem>
 #include <random>
@@ -58,7 +60,7 @@ void usage() {
 }
 
 bool read_file(const std::string& path, std::string& out) {
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(std::filesystem::u8path(path), std::ios::binary);
     if (!f) return false;
     std::ostringstream os;
     os << f.rdbuf();
@@ -101,6 +103,25 @@ std::optional<std::string> safe_relative_path(const std::string& p) {
     }
     if (!flush()) return std::nullopt;
     return out;
+}
+
+// True if `p` is `root` or lies below it (both already canonical).
+bool path_within(const std::filesystem::path& root, const std::filesystem::path& p) {
+    auto r = root.begin();
+    auto q = p.begin();
+    for (; r != root.end(); ++r, ++q) {
+        if (r->empty()) continue;  // trailing separator
+        if (q == p.end()) return false;
+#ifdef _WIN32
+        std::string a = r->u8string(), b = q->u8string();
+        std::transform(a.begin(), a.end(), a.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        std::transform(b.begin(), b.end(), b.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (a != b) return false;
+#else
+        if (*r != *q) return false;
+#endif
+    }
+    return true;
 }
 
 // Methods a client may forward to a remote server.
@@ -395,11 +416,74 @@ int main(int argc, char** argv) {
         std::string server_path = fs::absolute(target, ec).lexically_normal().u8string();
         auto digest = sha256(req.body);
         log::info("client '", client, "' uploaded ", *rel, " (", req.body.size(), " bytes) to ", server_path);
+        std::string client_dir =
+            fs::absolute(fs::path(cfg.upload_dir) / fs::u8path(client), ec).lexically_normal().u8string();
         send_json(res, {{"path", server_path},
                         {"relativePath", *rel},
                         {"client", client},
+                        {"clientDir", client_dir},
                         {"size", req.body.size()},
                         {"sha256", to_hex(std::string(reinterpret_cast<const char*>(digest.data()), digest.size()))}});
+    });
+
+    // Sends a file of <upload_dir>/<client>/: the client's uploads and what
+    // remote tools wrote there. `path` is relative to that directory or an
+    // absolute path inside it; symbolic links cannot lead outside it.
+    const size_t max_download = static_cast<size_t>(cfg.max_download_mb) * 1024 * 1024;
+    svr->Get("/v1/download", [&](const httplib::Request& req, httplib::Response& res) {
+        namespace fs = std::filesystem;
+        if (cfg.upload_dir.empty()) {
+            send_error(res, 403, rpc::InvalidRequest, "file transfer is disabled on this server (upload_dir not set)");
+            return;
+        }
+        std::string p = req.get_param_value("path");
+        std::string client = client_of(req);
+        fs::path root = fs::path(cfg.upload_dir) / fs::u8path(client);
+        std::error_code ec;
+        fs::path croot = fs::canonical(root, ec);
+        if (ec) {
+            send_error(res, 404, rpc::InvalidParams, "no files for client '" + client + "' on this server yet");
+            return;
+        }
+        fs::path candidate;
+        fs::path raw = fs::u8path(p);
+        if (!p.empty() && raw.is_absolute()) {
+            candidate = raw;
+        } else {
+            auto rel = safe_relative_path(p);
+            if (!rel) {
+                send_error(res, 400, rpc::InvalidParams,
+                           "invalid 'path': give a path relative to " + croot.u8string() + " or an absolute path in it");
+                return;
+            }
+            candidate = croot / fs::u8path(*rel);
+        }
+        fs::path target = fs::weakly_canonical(candidate, ec);
+        if (ec || !path_within(croot, target)) {
+            send_error(res, 403, rpc::InvalidParams, "only files in " + croot.u8string() + " can be downloaded");
+            return;
+        }
+        if (!fs::is_regular_file(target, ec)) {
+            send_error(res, 404, rpc::InvalidParams, "no such file: " + target.u8string());
+            return;
+        }
+        auto size = fs::file_size(target, ec);
+        if (ec || size > max_download) {
+            send_error(res, 413, rpc::InvalidParams,
+                       "file larger than max_download_mb (" + std::to_string(cfg.max_download_mb) + " MB)");
+            return;
+        }
+        std::string data;
+        if (!read_file(target.u8string(), data)) {
+            send_error(res, 500, rpc::InternalError, "cannot read " + target.u8string());
+            return;
+        }
+        auto digest = sha256(data);
+        log::info("client '", client, "' downloaded ", target.u8string(), " (", data.size(), " bytes)");
+        res.set_header("X-Server-Path", target.u8string());
+        res.set_header("X-Content-SHA256",
+                       to_hex(std::string(reinterpret_cast<const char*>(digest.data()), digest.size())));
+        res.set_content(std::move(data), "application/octet-stream");
     });
 
     svr->Post("/v1/reload", [&](const httplib::Request& req, httplib::Response& res) {
