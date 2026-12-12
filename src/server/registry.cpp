@@ -83,6 +83,9 @@ ServerConfig parse_config(const json& j) {
     c.max_workers = j.value("max_workers", c.max_workers);
     if (c.max_workers < 4 || c.max_workers > 4096) throw std::invalid_argument("max_workers must be within 4..4096");
     c.services_dir = j.value("services_dir", std::string());
+    c.upload_dir = j.value("upload_dir", std::string());
+    c.max_upload_mb = j.value("max_upload_mb", c.max_upload_mb);
+    if (c.max_upload_mb < 1 || c.max_upload_mb > 16384) throw std::invalid_argument("max_upload_mb must be within 1..16384");
     if (j.contains("revoked_clients")) c.revoked_clients = j["revoked_clients"].get<std::vector<std::string>>();
     c.refresh_interval_sec = j.value("refresh_interval_sec", c.refresh_interval_sec);
     c.request_timeout_ms = j.value("request_timeout_ms", c.request_timeout_ms);
@@ -100,6 +103,7 @@ ServerConfig load_config_file(const std::string& path) {
     resolve(c.public_key_file);
     resolve(c.secret_key_file);
     resolve(c.services_dir);
+    resolve(c.upload_dir);
     if (c.services_dir.empty()) return c;
 
     std::error_code ec;

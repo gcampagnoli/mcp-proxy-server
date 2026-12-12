@@ -51,6 +51,10 @@ Il client esporta inoltre due tool propri:
   li riavvia), aggiorna i tool locali e restituisce lo stato.
 - **`proxy__status`** – elenca i server remoti con stato, trasporto e numero di
   tool/resource/prompt.
+- **`proxy__upload`** `{local_path, remote_path?, overwrite?}` – carica un file
+  da questo computer al server (in `upload_dir/<nome client>/remote_path`) e
+  restituisce il percorso assoluto sul server, da passare ai tool degli MCP
+  remoti (che non vedono i file locali del client).
 
 (prefisso modificabile con `--local-prefix`, disattivabili con `--no-local-tools`).
 
@@ -91,6 +95,9 @@ Su Linux l'installazione (`cmake --install`, o l'ebuild Gentoo) crea:
 │   ├── fetch.json …
 └── mcp-enabled.d/             link ai servizi abilitati
     └── filesystem.json -> ../mcp-available.d/filesystem.json
+
+/var/lib/mcp-proxy-server/uploads/   file caricati dai client (upload_dir)
+└── laptop-mario/boards/main.dsn
 ```
 
 (con un prefisso diverso da `/usr` la cartella è `<prefisso>/etc/mcp-proxy-server`;
@@ -111,6 +118,8 @@ I percorsi relativi sono risolti rispetto alla cartella del file.
 | `max_workers`           | `32`          | numero massimo di richieste servite in parallelo (thread di lavoro, 4–4096); ogni client connesso ne occupa uno con il long-poll degli aggiornamenti |
 | `services_dir`          | –             | cartella dei servizi abilitati (`mcp-enabled.d`) |
 | `revoked_clients`       | `[]`          | nomi dei client le cui chiavi vengono rifiutate |
+| `upload_dir`            | –             | cartella dei file caricati con `proxy__upload`, una sottocartella per client (installata: `/var/lib/mcp-proxy-server/uploads`); assente = upload rifiutati |
+| `max_upload_mb`         | `100`         | dimensione massima di un file caricato |
 | `client_keys`           | `true`        | accetta le chiavi create da `mcp-proxy-keygen` |
 | `auth_token`            | –             | token condiviso accettato in aggiunta alle chiavi (sconsigliato) |
 | `refresh_interval_sec`  | `0`           | rilettura periodica delle liste (per MCP che non inviano `list_changed`) |
@@ -214,6 +223,7 @@ legacy non è supportato.
 | `GET /v1/catalog` | | `{version, servers:[{name, status, error, transport, serverInfo, instructions, tools, resources, resourceTemplates, prompts}]}` |
 | `GET /v1/events` | `?since=N&timeout=S` (max 60) | `{version}` appena la versione è diversa da `N`, o allo scadere |
 | `POST /v1/call` | `{server, method, params, timeout_ms?}` – metodi: `tools/call`, `resources/read`, `prompts/get`, `completion/complete`, `ping` | `{result}` oppure `{error:{code,message,data}}` |
+| `POST /v1/upload` | `?path=REL&overwrite=0\|1`, corpo = contenuto del file | `{path, relativePath, client, size, sha256}`; 400 percorso non valido, 403 upload disattivati, 409 file esistente, 413 troppo grande |
 | `POST /v1/reload` | `{server?, restart?}` | `{version}` |
 
 ## Client
@@ -262,7 +272,9 @@ chiavi client (anche contro un'implementazione HMAC indipendente), chiavi
 false o mancanti rifiutate, revoca, TLS, `--check-config`, prefissi, inoltro di
 tool/resource/prompt, trasporto HTTP (JSON e SSE), propagazione di
 `list_changed`, abilitazione e disabilitazione dei servizi, file di servizio
-non valido, `proxy__reload`, `proxy__status`, riconnessione dopo un crash.
+non valido, `proxy__reload`, `proxy__status`, `proxy__upload` (sottocartelle,
+sovrascrittura, percorsi non sicuri, limite di dimensione, lettura del file da
+parte di un tool remoto), riconnessione dopo un crash.
 Con `--scripts-dir` (impostato da `ctest` su Linux) usa anche gli script
 `mcp-proxy-services`, `mcp-proxy-keygen` e `mcp-proxy-gen-tls`.
 

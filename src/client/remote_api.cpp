@@ -91,6 +91,17 @@ json RemoteApi::call(const std::string& server, const std::string& method, const
     return r.contains("result") ? r["result"] : json::object();
 }
 
+json RemoteApi::upload(const std::string& remote_path, const std::string& data, bool overwrite) const {
+    auto cli = std::make_unique<httplib::Client>(origin_);
+    configure(cli.get(), 300);
+    cli->set_write_timeout(std::chrono::seconds(300));
+    httplib::Headers h;
+    if (!token_.empty()) h.emplace("Authorization", "Bearer " + token_);
+    std::string path = "/v1/upload?path=" + url_encode(remote_path) + "&overwrite=" + (overwrite ? "1" : "0");
+    return parse_response(cli->Post(join_path(base_path_, path), h, data, "application/octet-stream"),
+                          "upload");
+}
+
 json RemoteApi::reload(const std::optional<std::string>& server, bool restart) const {
     json body{{"restart", restart}};
     if (server) body["server"] = *server;

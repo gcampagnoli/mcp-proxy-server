@@ -211,7 +211,9 @@ def main():
                 "secret_key_file": "server.key",
                 "max_workers": 8,
                 "services_dir": "mcp-enabled.d",
-                "revoked_clients": []}
+                "revoked_clients": [],
+                "upload_dir": "uploads",
+                "max_upload_mb": 1}
     if tls:
         main_cfg["public_key_file"] = "server.crt"
         SSL_CTX = ssl.create_default_context(cafile=crt)
@@ -339,6 +341,37 @@ def main():
         got = client.result("prompts/get", {"name": "alpha__greet", "arguments": {"who": "Bob"}})
         assert got["messages"][0]["content"]["text"] == "Hello Bob"
         print("ok  resources and prompts")
+
+        # proxy__upload: the file lands in <upload_dir>/<client>/ and remote tools can read it
+        payload = bytes(range(256)) * 40
+        local = os.path.join(tmp, "board.bin")
+        with open(local, "wb") as f:
+            f.write(payload)
+        up = client.call("proxy__upload", {"local_path": local})
+        assert not up.get("isError"), up
+        info = up["structuredContent"]
+        assert os.path.normcase(os.path.realpath(info["path"])) == os.path.normcase(
+            os.path.realpath(os.path.join(confdir, "uploads", "e2e", "board.bin"))), info
+        assert info["size"] == len(payload) and info["sha256"] == hashlib.sha256(payload).hexdigest(), info
+        assert text_of(client.call("alpha__cat", {"path": info["path"]})) == payload.hex()
+        up = client.call("proxy__upload", {"local_path": local, "remote_path": "boards/rev2/main.bin"})
+        assert not up.get("isError") and up["structuredContent"]["path"].replace("\\", "/").endswith(
+            "e2e/boards/rev2/main.bin"), up
+        up = client.call("proxy__upload", {"local_path": local})
+        assert up.get("isError") and "already exists" in text_of(up), up
+        assert not client.call("proxy__upload", {"local_path": local, "overwrite": True}).get("isError")
+        for bad in ("../evil.bin", "/etc/passwd", "a/../../b", "C:/x", "a\\b"):
+            up = client.call("proxy__upload", {"local_path": local, "remote_path": bad})
+            assert up.get("isError") and "invalid 'path'" in text_of(up), (bad, up)
+        assert not os.path.exists(os.path.join(confdir, "evil.bin"))
+        big = os.path.join(tmp, "big.bin")
+        with open(big, "wb") as f:
+            f.write(b"x" * (1024 * 1024 + 1))
+        up = client.call("proxy__upload", {"local_path": big})
+        assert up.get("isError") and "max_upload_mb" in text_of(up), up
+        up = client.call("proxy__upload", {"local_path": os.path.join(tmp, "missing.bin")})
+        assert up.get("isError") and "not a file" in text_of(up), up
+        print("ok  proxy__upload (subdirs, overwrite, unsafe paths, size limit)")
 
         client.drain()
         assert text_of(client.call("alpha__grow")) == "extra_1"

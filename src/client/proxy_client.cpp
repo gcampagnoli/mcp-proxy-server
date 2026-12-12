@@ -6,6 +6,8 @@
 
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <sstream>
 #include <thread>
@@ -91,6 +93,26 @@ json ProxyClient::local_tool_defs() const {
                                      "and number of tools, resources and prompts."},
                      {"inputSchema", {{"type", "object"}, {"properties", json::object()}}},
                      {"annotations", {{"readOnlyHint", true}}}});
+    tools.push_back(
+        {{"name", local_name("upload")},
+         {"title", "Upload a file to the MCP proxy server"},
+         {"description",
+          "Upload a file from this computer to the machine running the remote MCP servers, so that their tools "
+          "can read it. Returns the absolute path of the file on the server: pass that path to the remote tools "
+          "(local paths of this computer do not exist there). Files are stored in a directory of this client on "
+          "the server; remote_path may contain subdirectories."},
+         {"inputSchema",
+          {{"type", "object"},
+           {"properties",
+            {{"local_path", {{"type", "string"}, {"description", "Path of the file on this computer"}}},
+             {"remote_path",
+              {{"type", "string"},
+               {"description", "Relative destination path on the server, e.g. 'boards/main.dsn' (default: the "
+                               "file name)"}}},
+             {"overwrite",
+              {{"type", "boolean"}, {"description", "Replace an existing file with the same name (default: false)"}}}}},
+           {"required", json::array({"local_path"})}}},
+         {"annotations", {{"readOnlyHint", false}, {"destructiveHint", false}, {"openWorldHint", true}}}});
     return tools;
 }
 
@@ -370,6 +392,7 @@ json ProxyClient::do_tools_call(const json& params) {
     json args = params.contains("arguments") && params["arguments"].is_object() ? params["arguments"] : json::object();
     if (opt_.local_tools && name == local_name("reload")) return tool_reload(args);
     if (opt_.local_tools && name == local_name("status")) return tool_status();
+    if (opt_.local_tools && name == local_name("upload")) return tool_upload(args);
 
     auto route = find_route(true, name);
     if (!route) throw RpcError(rpc::InvalidParams, "unknown tool: " + name);
@@ -468,6 +491,42 @@ json ProxyClient::tool_status() {
         os << "\n";
     }
     return text_result(os.str());
+}
+
+json ProxyClient::tool_upload(const json& args) {
+    namespace fs = std::filesystem;
+    if (!args.contains("local_path") || !args["local_path"].is_string() ||
+        args["local_path"].get<std::string>().empty())
+        return text_result("local_path is required", true);
+    const std::string local = args["local_path"];
+    fs::path lp = fs::u8path(local);
+    std::error_code ec;
+    if (!fs::is_regular_file(lp, ec)) return text_result("not a file on this computer: " + local, true);
+    std::string remote = args.contains("remote_path") && args["remote_path"].is_string()
+                             ? args["remote_path"].get<std::string>()
+                             : std::string();
+    if (remote.empty()) remote = lp.filename().u8string();
+    bool overwrite = args.contains("overwrite") && args["overwrite"].is_boolean() && args["overwrite"].get<bool>();
+
+    std::ifstream in(lp, std::ios::binary);
+    if (!in) return text_result("cannot read " + local, true);
+    std::ostringstream buf;
+    buf << in.rdbuf();
+    std::string data = buf.str();
+
+    json r;
+    try {
+        r = api_.upload(remote, data, overwrite);
+    } catch (const std::exception& e) {
+        return text_result(std::string("upload failed: ") + e.what(), true);
+    }
+    std::ostringstream os;
+    os << "Uploaded " << local << " (" << r.value("size", uint64_t{0}) << " bytes, sha256 "
+       << r.value("sha256", std::string()) << ").\nPath on the server: " << r.value("path", std::string())
+       << "\nUse this path in the tools of the remote MCP servers.";
+    json result = text_result(os.str());
+    result["structuredContent"] = r;
+    return result;
 }
 
 json ProxyClient::tool_reload(const json& args) {

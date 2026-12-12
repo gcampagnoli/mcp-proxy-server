@@ -22,6 +22,8 @@ find_package(Threads REQUIRED)
 # <prefix>/etc/mcp-proxy-server otherwise.
 set(MCP_PROXY_CONFDIR "${CMAKE_INSTALL_FULL_SYSCONFDIR}/mcp-proxy-server" CACHE PATH
     "Configuration directory of mcp-proxy-server")
+set(MCP_PROXY_UPLOAD_DIR "${CMAKE_INSTALL_FULL_LOCALSTATEDIR}/lib/mcp-proxy-server/uploads" CACHE PATH
+    "Where mcp-proxy-server stores the files uploaded by clients")
 
 if(MCP_PROXY_WITH_TLS)
     if(MINGW AND MCP_PROXY_STATIC)
@@ -134,9 +136,12 @@ if(NOT WIN32)
     foreach(script IN LISTS MCP_PROXY_SCRIPTS)
         install(PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/${script} DESTINATION ${CMAKE_INSTALL_SBINDIR})
     endforeach()
-    install(FILES etc/mcp-proxy-server.json DESTINATION ${MCP_PROXY_CONFDIR})
+    configure_file(etc/mcp-proxy-server.json.in ${CMAKE_CURRENT_BINARY_DIR}/mcp-proxy-server.json @ONLY)
+    install(FILES ${CMAKE_CURRENT_BINARY_DIR}/mcp-proxy-server.json DESTINATION ${MCP_PROXY_CONFDIR})
     install(DIRECTORY etc/mcp-available.d DESTINATION ${MCP_PROXY_CONFDIR})
     install(DIRECTORY DESTINATION ${MCP_PROXY_CONFDIR}/mcp-enabled.d)
+    install(DIRECTORY DESTINATION ${MCP_PROXY_UPLOAD_DIR}
+        DIRECTORY_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE)
 endif()
 
 if(MCP_PROXY_BUILD_TESTS)

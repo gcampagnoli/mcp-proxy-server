@@ -23,6 +23,9 @@ public:
     // Throws RpcError for errors reported by the remote MCP server.
     json call(const std::string& server, const std::string& method, const json& params, int timeout_ms) const;
     json reload(const std::optional<std::string>& server, bool restart) const;
+    // Stores `data` on the server as <upload_dir>/<client>/<remote_path>;
+    // returns {path, relativePath, client, size, sha256}.
+    json upload(const std::string& remote_path, const std::string& data, bool overwrite) const;
 
     const std::string& url() const { return url_; }
 

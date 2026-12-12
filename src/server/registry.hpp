@@ -34,6 +34,8 @@ struct ServerConfig {
     int max_workers = 32;         // requests served in parallel
     std::string services_dir;     // directory of enabled service files (Claude JSON)
     std::vector<std::string> revoked_clients;
+    std::string upload_dir;        // files uploaded by clients, in <upload_dir>/<client>/; empty = off
+    int max_upload_mb = 100;       // largest accepted upload
     int refresh_interval_sec = 0;  // 0 = only refresh on list_changed / reload
     int request_timeout_ms = 120000;
     int connect_timeout_ms = 30000;

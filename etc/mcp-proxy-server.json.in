@@ -21,6 +21,11 @@
   // mcp-available.d/NAME.json; each file uses the Claude "mcpServers" format.
   "services_dir": "mcp-enabled.d",
 
+  // Files uploaded by the clients (proxy__upload tool) are stored in
+  // <upload_dir>/<client name>/; remove the line to refuse uploads.
+  "upload_dir": "@MCP_PROXY_UPLOAD_DIR@",
+  "max_upload_mb": 100,
+
   // Clients whose keys are refused (names given to mcp-proxy-keygen).
   "revoked_clients": [],
 

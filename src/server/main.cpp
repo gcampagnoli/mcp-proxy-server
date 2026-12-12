@@ -16,7 +16,10 @@
 
 #include <httplib.h>
 
+#include <atomic>
 #include <csignal>
+#include <filesystem>
+#include <random>
 #include <ctime>
 #include <fstream>
 #include <sstream>
@@ -70,6 +73,34 @@ void send_json(httplib::Response& res, const json& j, int status = 200) {
 
 void send_error(httplib::Response& res, int status, int code, const std::string& message) {
     send_json(res, {{"error", {{"code", code}, {"message", message}}}}, status);
+}
+
+// Validates a client-supplied relative path ("dir/file.pcb"): no absolute
+// paths, drive letters, backslashes, "." or ".." components, control
+// characters. Returns it normalised, or nothing.
+std::optional<std::string> safe_relative_path(const std::string& p) {
+    if (p.empty() || p.size() > 1024) return std::nullopt;
+    std::string out, part;
+    auto flush = [&]() -> bool {
+        if (part.empty() || part == "." || part == ".." || part.size() > 255) return false;
+        if (part.back() == '.' || part.back() == ' ') return false;  // Windows would strip them
+        out += (out.empty() ? "" : "/") + part;
+        part.clear();
+        return true;
+    };
+    for (char c : p) {
+        unsigned char u = static_cast<unsigned char>(c);
+        if (u < 0x20 || u == 0x7f || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' ||
+            c == '>' || c == '|')
+            return std::nullopt;
+        if (c == '/') {
+            if (!flush()) return std::nullopt;
+        } else {
+            part.push_back(c);
+        }
+    }
+    if (!flush()) return std::nullopt;
+    return out;
 }
 
 // Methods a client may forward to a remote server.
@@ -223,7 +254,8 @@ int main(int argc, char** argv) {
     svr->new_task_queue = [workers] { return new httplib::ThreadPool(static_cast<size_t>(workers)); };
     svr->set_read_timeout(std::chrono::seconds(30));
     svr->set_write_timeout(std::chrono::seconds(30));
-    svr->set_payload_max_length(64 * 1024 * 1024);
+    const size_t max_upload = static_cast<size_t>(cfg.max_upload_mb) * 1024 * 1024;
+    svr->set_payload_max_length(std::max<size_t>(64 * 1024 * 1024, max_upload + 1024));
 
     const std::string shared_auth = cfg.auth_token.empty() ? "" : "Bearer " + cfg.auth_token;
     svr->set_pre_routing_handler([&](const httplib::Request& req, httplib::Response& res) {
@@ -244,6 +276,17 @@ int main(int argc, char** argv) {
         send_error(res, 401, rpc::InvalidRequest, "unauthorized");
         return httplib::Server::HandlerResponse::Handled;
     });
+
+    // Name of the authenticated client (the pre-routing handler already checked it).
+    auto client_of = [&](const httplib::Request& req) -> std::string {
+        std::string header = req.get_header_value("Authorization");
+        std::string why;
+        if (!key_secret.empty() && header.rfind("Bearer ", 0) == 0) {
+            auto info = verify_client_key(key_secret, header.substr(7), static_cast<int64_t>(std::time(nullptr)), why);
+            if (info) return info->client;
+        }
+        return auth_required ? "shared" : "anonymous";
+    };
 
     svr->Get("/v1/health", [&](const httplib::Request&, httplib::Response& res) {
         send_json(res, {{"status", "ok"}, {"version", registry.version()}, {"server", "mcp-proxy-server"},
@@ -295,6 +338,68 @@ int main(int argc, char** argv) {
         } catch (const std::exception& e) {
             send_json(res, {{"error", RpcError(rpc::InternalError, e.what()).to_json()}});
         }
+    });
+
+    // Raw body = file contents, stored as <upload_dir>/<client>/<path>.
+    std::atomic<uint64_t> upload_seq{0};
+    svr->Post("/v1/upload", [&](const httplib::Request& req, httplib::Response& res) {
+        namespace fs = std::filesystem;
+        if (cfg.upload_dir.empty()) {
+            send_error(res, 403, rpc::InvalidRequest, "uploads are disabled on this server (upload_dir not set)");
+            return;
+        }
+        auto rel = safe_relative_path(req.get_param_value("path"));
+        if (!rel) {
+            send_error(res, 400, rpc::InvalidParams,
+                       "invalid 'path': give a relative path without '..', drive letters or special characters");
+            return;
+        }
+        if (req.body.size() > max_upload) {
+            send_error(res, 413, rpc::InvalidParams,
+                       "file larger than max_upload_mb (" + std::to_string(cfg.max_upload_mb) + " MB)");
+            return;
+        }
+        std::string overwrite_param = req.get_param_value("overwrite");
+        bool overwrite = overwrite_param == "1" || overwrite_param == "true";
+        std::string client = client_of(req);
+        fs::path target = fs::path(cfg.upload_dir) / fs::u8path(client) / fs::u8path(*rel);
+        std::error_code ec;
+        if (fs::exists(target, ec) && !overwrite) {
+            send_error(res, 409, rpc::InvalidParams, "'" + *rel + "' already exists (set overwrite)");
+            return;
+        }
+        fs::create_directories(target.parent_path(), ec);
+        if (ec) {
+            send_error(res, 500, rpc::InternalError, "cannot create the upload directory: " + ec.message());
+            return;
+        }
+        fs::path tmp = target;
+        tmp += ".upload-" + std::to_string(++upload_seq) + "-" + std::to_string(std::random_device{}());
+        {
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            out.write(req.body.data(), static_cast<std::streamsize>(req.body.size()));
+            out.close();
+            if (!out) {
+                fs::remove(tmp, ec);
+                send_error(res, 500, rpc::InternalError, "cannot write the uploaded file");
+                return;
+            }
+        }
+        if (overwrite) fs::remove(target, ec);  // rename does not replace files on Windows
+        fs::rename(tmp, target, ec);
+        if (ec) {
+            fs::remove(tmp, ec);
+            send_error(res, 500, rpc::InternalError, "cannot store the uploaded file: " + ec.message());
+            return;
+        }
+        std::string server_path = fs::absolute(target, ec).lexically_normal().u8string();
+        auto digest = sha256(req.body);
+        log::info("client '", client, "' uploaded ", *rel, " (", req.body.size(), " bytes) to ", server_path);
+        send_json(res, {{"path", server_path},
+                        {"relativePath", *rel},
+                        {"client", client},
+                        {"size", req.body.size()},
+                        {"sha256", to_hex(std::string(reinterpret_cast<const char*>(digest.data()), digest.size()))}});
     });
 
     svr->Post("/v1/reload", [&](const httplib::Request& req, httplib::Response& res) {

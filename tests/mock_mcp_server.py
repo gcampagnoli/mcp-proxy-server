@@ -26,6 +26,8 @@ def tools():
          "inputSchema": {"type": "object", "properties": {"a": {"type": "number"}, "b": {"type": "number"}}}},
         {"name": "grow", "description": "Add a new tool at runtime", "inputSchema": {"type": "object"}},
         {"name": "crash", "description": "Exit the process", "inputSchema": {"type": "object"}},
+        {"name": "cat", "description": "Return the contents of a file (hex)",
+         "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}}}},
     ]
     return base + [{"name": t, "description": "dynamic tool", "inputSchema": {"type": "object"}} for t in extra_tools]
 
@@ -60,6 +62,9 @@ def handle(msg):
             send({"jsonrpc": "2.0", "id": mid, "result": result})
             send({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
             return
+        elif name == "cat":
+            with open(args["path"], "rb") as f:
+                result = text(f.read().hex())
         elif name == "crash":
             sys.exit(3)
         elif name in extra_tools:
