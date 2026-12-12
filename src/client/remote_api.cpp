@@ -13,7 +13,16 @@ namespace mcpp {
 namespace {
 
 json parse_response(const httplib::Result& res, const std::string& what) {
-    if (!res) throw std::runtime_error(what + ": " + httplib::to_string(res.error()));
+    if (!res) {
+        std::string err = httplib::to_string(res.error());
+        if (err.find("hostname verification") != std::string::npos) {
+            err += " (the host name in --server is not in the server certificate: on the server run "
+                   "'mcp-proxy-gen-tls -k -n HOST', restart it and use the new server.crt)";
+        } else if (err.find("certificate verification") != std::string::npos) {
+            err += " (pass the server's server.crt with --ca-cert)";
+        }
+        throw std::runtime_error(what + ": " + err);
+    }
     if (res->status == 401) throw std::runtime_error(what + ": unauthorized (check the token)");
     json body = json::parse(res->body, nullptr, false);
     if (res->status != 200) {

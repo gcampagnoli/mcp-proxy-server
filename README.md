@@ -155,10 +155,23 @@ Opzione `-C CARTELLA` (o `MCP_PROXY_CONFDIR`) per una cartella diversa.
 
 ### Chiavi
 
-`mcp-proxy-gen-tls` crea `server.crt` (pubblica, autofirmata, valida 10 anni,
-con nome host, `localhost` e IP locali come subjectAltName) e `server.key`
-(segreta). Opzioni: `-d CARTELLA`, `-D GIORNI`, `-s DNS:nome,IP:indirizzo`
-per nomi aggiuntivi, `-f` per sostituire le chiavi esistenti.
+`mcp-proxy-gen-tls` crea `server.crt` (pubblica, autofirmata, valida 10 anni)
+e `server.key` (segreta). Il certificato contiene sempre il nome host locale,
+`localhost` e gli IP locali; **il nome pubblico con cui i client raggiungono il
+server va indicato con `-n`**, altrimenti il client rifiuta la connessione
+(`SSL server hostname verification failed`). Per cambiare o aggiungere nomi
+dopo l'installazione si rigenera solo il certificato, mantenendo la chiave
+segreta e quindi le chiavi dei client:
+
+```sh
+mcp-proxy-gen-tls -k -n mcp.example.com -n 203.0.113.10
+# riavviare mcp-proxy-server e copiare il nuovo server.crt sui client
+```
+
+Opzioni: `-d CARTELLA`, `-n NOME` (ripetibile, il primo diventa il CN),
+`-s DNS:nome,IP:indirizzo` per voci aggiuntive, `-D GIORNI`, `-k` nuovo
+certificato con la chiave esistente, `-f` nuova coppia di chiavi (revoca tutte
+le chiavi dei client).
 
 `mcp-proxy-keygen CLIENT` genera una chiave valida per un client:
 
@@ -211,7 +224,7 @@ mcp-proxy-client --server https://host-remoto:8765 --ca-cert server.crt --token 
 
 `server.crt` è il certificato pubblico del server (copiarlo dal server, non è
 segreto). Il nome usato in `--server` deve comparire nel certificato (vedi
-`mcp-proxy-gen-tls -s`). Nelle build Windows (MinGW) cpp-httplib non verifica
+`mcp-proxy-gen-tls -k -n NOME`). Nelle build Windows (MinGW) cpp-httplib non verifica
 gli indirizzi IP nel certificato: collegarsi per nome host.
 
 Esempio per Claude Desktop (`claude_desktop_config.json`) o `.mcp.json` di Claude Code:

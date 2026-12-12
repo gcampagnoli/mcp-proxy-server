@@ -181,6 +181,18 @@ def main():
         assert r.returncode == 0, r.stderr
         r = run([sh, os.path.join(scripts, "mcp-proxy-gen-tls"), "-d", confdir])
         assert r.returncode != 0, "gen-tls overwrote existing keys without -f"
+        with open(key_file, "rb") as f:
+            key_before = f.read()
+        r = run([sh, os.path.join(scripts, "mcp-proxy-gen-tls"), "-d", confdir, "-k",
+                 "-n", "proxy.example.test", "-n", "10.1.2.3"])
+        assert r.returncode == 0, r.stderr
+        with open(key_file, "rb") as f:
+            assert f.read() == key_before, "gen-tls -k changed server.key"
+        if shutil.which("openssl"):
+            r = run(["openssl", "x509", "-in", crt, "-noout", "-subject", "-ext", "subjectAltName"])
+            assert "proxy.example.test" in r.stdout and "DNS:proxy.example.test" in r.stdout, r.stdout
+            assert "IP Address:10.1.2.3" in r.stdout and "IP Address:127.0.0.1" in r.stdout, r.stdout
+        print("ok  mcp-proxy-gen-tls -k: new certificate, same secret key")
     elif shutil.which("openssl") and not a.no_tls:
         r = run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
                  "-days", "2", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
