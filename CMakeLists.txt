@@ -13,6 +13,7 @@ endif()
 option(MCP_PROXY_WITH_TLS "Enable HTTPS (client and server) through OpenSSL" ON)
 option(MCP_PROXY_USE_SYSTEM_DEPS "Use installed nlohmann_json and cpp-httplib instead of downloading them" OFF)
 option(MCP_PROXY_STATIC "Link the executables statically (MinGW only)" ON)
+option(MCP_PROXY_BUILD_TESTS "Register the end-to-end test (needs Python 3)" ON)
 
 find_package(Threads REQUIRED)
 
@@ -31,6 +32,12 @@ if(MCP_PROXY_USE_SYSTEM_DEPS)
     find_package(nlohmann_json 3.11 REQUIRED)
     find_package(httplib REQUIRED)
     set(MCP_PROXY_HTTPLIB_TARGET httplib::httplib)
+    # A compiled cpp-httplib (as distributions ship it) has HTTPS only if it
+    # was itself built with OpenSSL.
+    if(MCP_PROXY_WITH_TLS AND NOT HTTPLIB_IS_USING_OPENSSL)
+        message(FATAL_ERROR "the installed cpp-httplib has no OpenSSL support: "
+                            "rebuild it with OpenSSL or pass -DMCP_PROXY_WITH_TLS=OFF")
+    endif()
 else()
     include(FetchContent)
     FetchContent_Declare(nlohmann_json
@@ -105,9 +112,11 @@ endif()
 
 install(TARGETS mcp-proxy-server mcp-proxy-client RUNTIME DESTINATION bin)
 
-enable_testing()
-find_package(Python3 COMPONENTS Interpreter)
-if(Python3_FOUND)
+if(MCP_PROXY_BUILD_TESTS)
+    enable_testing()
+    find_package(Python3 COMPONENTS Interpreter)
+endif()
+if(MCP_PROXY_BUILD_TESTS AND Python3_FOUND)
     add_test(NAME e2e
         COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e_test.py
                 --server $<TARGET_FILE:mcp-proxy-server>

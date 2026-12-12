@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Giovanni Campagnoli
+#if !defined(_WIN32) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE  // kill(), setpgid() etc. under strict -std=c++17 (Cygwin, musl)
+#endif
+
 #include "common/process.hpp"
 
 #include <algorithm>
