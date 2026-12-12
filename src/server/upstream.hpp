@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Giovanni Campagnoli
 // A connection from the proxy server to one remote MCP server, over stdio
 // (child process) or Streamable HTTP.
 #pragma once

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Giovanni Campagnoli
 // mcp-proxy-server: connects to the configured remote MCP servers and exposes
 // their aggregated catalog over a small HTTP API used by mcp-proxy-client.
 //
@@ -165,7 +167,9 @@ int main(int argc, char** argv) {
 
     svr->Get("/v1/health", [&](const httplib::Request&, httplib::Response& res) {
         send_json(res, {{"status", "ok"}, {"version", registry.version()}, {"server", "mcp-proxy-server"},
-                        {"serverVersion", MCP_PROXY_VERSION}});
+                        {"serverVersion", MCP_PROXY_VERSION},
+                        {"license", "AGPL-3.0-or-later"},
+                        {"source", "https://github.com/gcampagnoli/mcp-proxy-server"}});
     });
 
     svr->Get("/v1/catalog", [&](const httplib::Request&, httplib::Response& res) {

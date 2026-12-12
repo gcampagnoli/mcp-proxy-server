@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Giovanni Campagnoli
 // Child process with piped stdin/stdout (stderr is inherited), used to run
 // stdio MCP servers. On Windows the child and all its descendants live in a
 // job object, so terminate() also kills e.g. the node.exe started by npx.cmd.

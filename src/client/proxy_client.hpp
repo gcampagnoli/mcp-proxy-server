@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Giovanni Campagnoli
 // Local stdio MCP server that re-exposes everything the remote
 // mcp-proxy-server aggregates. Every tool and prompt is renamed
 // "<remote server><separator><name>", resources become

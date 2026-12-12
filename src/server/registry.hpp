@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Giovanni Campagnoli
 // Registry of the remote MCP servers: owns their connections, keeps their
 // tools/resources/prompts, and bumps a version number whenever the catalog
 // changes so that clients can long-poll for updates.

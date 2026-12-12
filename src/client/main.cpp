@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Giovanni Campagnoli
 // mcp-proxy-client: a local stdio MCP server (for Claude Desktop, Claude Code,
 // or any MCP host) that exposes the remote MCP servers aggregated by
 // mcp-proxy-server.

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Giovanni Campagnoli
 """End-to-end test: mcp-proxy-server + mcp-proxy-client + mock stdio MCP servers.
 
 usage: e2e_test.py --server PATH/mcp-proxy-server --client PATH/mcp-proxy-client

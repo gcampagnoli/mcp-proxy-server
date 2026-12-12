@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Giovanni Campagnoli
 """Tiny stdio MCP server used by the end-to-end test.
 
 Tools: echo, add, grow (adds a tool and sends tools/list_changed), crash.

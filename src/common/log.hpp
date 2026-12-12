@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Giovanni Campagnoli
 // Minimal thread-safe logger writing to stderr (stdout is reserved for the
 // MCP stdio protocol in the client).
 #pragma once

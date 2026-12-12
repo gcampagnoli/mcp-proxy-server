@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Giovanni Campagnoli
 """Minimal Streamable HTTP MCP server for the end-to-end test.
 
 usage: mock_http_mcp_server.py PORT

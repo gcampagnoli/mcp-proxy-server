@@ -109,7 +109,7 @@ Opzioni da riga di comando: `--host`, `--port`, `--token` (o variabile
 
 | Metodo e percorso | Corpo / parametri | Risposta |
 |---|---|---|
-| `GET /v1/health` (senza autenticazione) | | `{status, version}` |
+| `GET /v1/health` (senza autenticazione) | | `{status, version, license, source}` |
 | `GET /v1/catalog` | | `{version, servers:[{name, status, error, transport, serverInfo, instructions, tools, resources, resourceTemplates, prompts}]}` |
 | `GET /v1/events` | `?since=N&timeout=S` (max 60) | `{version}` appena la versione è diversa da `N`, o allo scadere |
 | `POST /v1/call` | `{server, method, params, timeout_ms?}` – metodi: `tools/call`, `resources/read`, `prompts/get`, `completion/complete`, `ping` | `{result}` oppure `{error:{code,message,data}}` |
@@ -158,6 +158,16 @@ inoltro di tool/resource/prompt, trasporto HTTP (JSON e SSE), propagazione di
 ```powershell
 python tests/e2e_test.py --server build/mcp-proxy-server.exe --client build/mcp-proxy-client.exe
 ```
+
+## Licenza
+
+Copyright (C) 2026 Giovanni Campagnoli
+
+Distribuito con licenza [GNU Affero General Public License v3.0 o successiva](LICENSE)
+(AGPL-3.0-or-later). Chi usa, modifica o integra questo codice deve rilasciare
+con la stessa licenza il codice sorgente delle versioni che distribuisce **e**
+di quelle che mette a disposizione di altri tramite rete (ad esempio un
+`mcp-proxy-server` modificato raggiungibile da altri utenti).
 
 ## Struttura
 

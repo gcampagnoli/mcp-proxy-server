@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Giovanni Campagnoli
 // JSON-RPC 2.0 / MCP helpers shared by the server and the client.
 #pragma once
 
