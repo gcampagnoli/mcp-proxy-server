@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "ngspice": {
+      "command": "ngspice-mcp",
+      "args": ["--root", "/var/lib/mcp-proxy-server/uploads"]
+    }
+  }
+}

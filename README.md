@@ -174,6 +174,12 @@ di servizio non valido viene segnalato nel log e ignorato senza toccare gli
 altri; `mcp-proxy-server --check-config` mostra la configurazione risultante.
 Opzione `-C CARTELLA` (o `MCP_PROXY_CONFDIR`) per una cartella diversa.
 
+Il servizio `ngspice` usa [ngspice-mcp](https://github.com/gcampagnoli/ngspice-mcp)
+(simulazioni SPICE con ngspice; su Gentoo `sci-electronics/ngspice-mcp`): i client
+possono simulare un netlist passato come testo (`ngspice__simulate`) o caricato con
+`proxy__upload` (`ngspice__simulate_file` con il percorso restituito, `save_raw` per
+riprendere i risultati completi con `proxy__download`).
+
 ### Chiavi
 
 `mcp-proxy-gen-tls` crea `server.crt` (pubblica, autofirmata, valida 10 anni)
