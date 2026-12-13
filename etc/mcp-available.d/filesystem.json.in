@@ -2,7 +2,7 @@
   "mcpServers": {
     "filesystem": {
       "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/srv/mcp/files", "@MCP_PROXY_UPLOAD_DIR@"]
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "@MCP_PROXY_UPLOAD_DIR@"]
     }
   }
 }

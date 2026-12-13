@@ -22,7 +22,8 @@ find_package(Threads REQUIRED)
 # <prefix>/etc/mcp-proxy-server otherwise.
 set(MCP_PROXY_CONFDIR "${CMAKE_INSTALL_FULL_SYSCONFDIR}/mcp-proxy-server" CACHE PATH
     "Configuration directory of mcp-proxy-server")
-set(MCP_PROXY_UPLOAD_DIR "${CMAKE_INSTALL_FULL_LOCALSTATEDIR}/lib/mcp-proxy-server/uploads" CACHE PATH
+# Shared with the filesystem service, which is allowed this directory.
+set(MCP_PROXY_UPLOAD_DIR "/srv/mcp/files" CACHE PATH
     "Where mcp-proxy-server stores the files uploaded by clients")
 
 if(MCP_PROXY_WITH_TLS)
@@ -148,8 +149,7 @@ if(NOT WIN32)
         install(FILES ${CMAKE_CURRENT_BINARY_DIR}/mcp-available.d/${_out} DESTINATION ${MCP_PROXY_CONFDIR}/mcp-available.d)
     endforeach()
     install(DIRECTORY DESTINATION ${MCP_PROXY_CONFDIR}/mcp-enabled.d)
-    install(DIRECTORY DESTINATION ${MCP_PROXY_UPLOAD_DIR}
-        DIRECTORY_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE)
+    install(DIRECTORY DESTINATION ${MCP_PROXY_UPLOAD_DIR})
 endif()
 
 if(MCP_PROXY_BUILD_TESTS)

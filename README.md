@@ -55,11 +55,11 @@ Il client esporta inoltre due tool propri:
   da questo computer al server (in `upload_dir/<nome client>/remote_path`) e
   restituisce il percorso assoluto sul server, da passare ai tool degli MCP
   remoti (che non vedono i file locali del client).
-  Il servizio `filesystem` fornito permette sia `/srv/mcp/files` sia
-  `upload_dir`, così i suoi tool leggono e scrivono i file caricati e possono
-  creare sottocartelle in quella del client; gli altri MCP che devono usare i
-  file caricati vanno configurati allo stesso modo (permettono l'accesso alle
-  cartelle di tutti i client).
+  `upload_dir` è per default `/srv/mcp/files`, la cartella permessa al servizio
+  `filesystem` fornito: i suoi tool leggono e scrivono i file caricati e possono
+  creare sottocartelle in quella del client. Gli altri MCP che devono usare i
+  file caricati vanno configurati con la stessa cartella (vedono quelle di tutti
+  i client).
 - **`proxy__download`** `{remote_path, local_path, overwrite?}` – scarica sul
   computer locale un file della cartella del client sul server
   (`upload_dir/<nome client>/`, restituita da `proxy__upload` come `clientDir`):
@@ -112,7 +112,7 @@ Su Linux l'installazione (`cmake --install`, o l'ebuild Gentoo) crea:
 └── mcp-enabled.d/             link ai servizi abilitati
     └── filesystem.json -> ../mcp-available.d/filesystem.json
 
-/var/lib/mcp-proxy-server/uploads/   file caricati dai client (upload_dir)
+/srv/mcp/files/                      file caricati dai client (upload_dir), visibili al servizio filesystem
 └── laptop-mario/boards/main.dsn
 ```
 
@@ -134,7 +134,7 @@ I percorsi relativi sono risolti rispetto alla cartella del file.
 | `max_workers`           | `32`          | numero massimo di richieste servite in parallelo (thread di lavoro, 4–4096); ogni client connesso ne occupa uno con il long-poll degli aggiornamenti |
 | `services_dir`          | –             | cartella dei servizi abilitati (`mcp-enabled.d`) |
 | `revoked_clients`       | `[]`          | nomi dei client le cui chiavi vengono rifiutate |
-| `upload_dir`            | –             | cartella dei file caricati con `proxy__upload`, una sottocartella per client (installata: `/var/lib/mcp-proxy-server/uploads`); assente = upload rifiutati |
+| `upload_dir`            | –             | cartella dei file caricati con `proxy__upload`, una sottocartella per client (installata: `/srv/mcp/files`, la cartella del servizio `filesystem`); assente = upload rifiutati |
 | `max_upload_mb`         | `100`         | dimensione massima di un file caricato |
 | `max_download_mb`       | `100`         | dimensione massima di un file scaricato |
 | `client_keys`           | `true`        | accetta le chiavi create da `mcp-proxy-keygen` |
