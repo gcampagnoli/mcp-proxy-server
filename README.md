@@ -167,12 +167,24 @@ e `headers`; `"disabled": true` lo esclude. I nomi dei server (le chiavi di
 mcp-proxy-services list                     # servizi disponibili e stato
 mcp-proxy-services enable filesystem git    # crea i link in mcp-enabled.d
 mcp-proxy-services disable git              # rimuove il link
+mcp-proxy-services reload                   # riavvia tutti i servizi e ricarica i tool
+mcp-proxy-services reload freerouting       # solo quelli indicati
+mcp-proxy-services reload -n                # ricarica gli elenchi dei tool senza riavviare
 ```
 
 Il server in esecuzione avvia o ferma i server MCP entro pochi secondi. Un file
 di servizio non valido viene segnalato nel log e ignorato senza toccare gli
 altri; `mcp-proxy-server --check-config` mostra la configurazione risultante.
 Opzione `-C CARTELLA` (o `MCP_PROXY_CONFDIR`) per una cartella diversa.
+
+`reload` serve dopo aver aggiornato un server MCP (nuova versione, nuovi tool):
+chiede al server in esecuzione di riavviare i servizi, attende che siano pronti
+e stampa per ciascuno lo stato e il numero di tool; i client ricevono subito il
+nuovo elenco. Usa `mcp-proxy-server --reload-services [--service NOME]
+[--no-restart]`, che si autentica con una chiave valida 5 minuti firmata con
+`secret_key_file` (quindi va eseguito come root, come `mcp-proxy-keygen`) e
+verifica che il server presenti esattamente il certificato `public_key_file`.
+Codice di uscita 3 se un servizio non è pronto.
 
 Anche i pacchetti dei server MCP possono installare il proprio servizio in
 `mcp-available.d`: [ngspice-mcp](https://github.com/gcampagnoli/ngspice-mcp)
@@ -224,6 +236,7 @@ mcp-proxy-server --config altro.json --log-level debug
 
 Opzioni: `--config`, `--host`, `--port`, `--token` (o `MCP_PROXY_TOKEN`),
 `--gen-client-key NOME`, `--days N`, `--check-config`,
+`--reload-services [--service NOME] [--no-restart]`,
 `--log-level debug|info|warn|error`.
 
 Su Windows i comandi che non terminano in `.exe` (es. `npx`, `uvx`, `python`)

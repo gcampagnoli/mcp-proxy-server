@@ -22,6 +22,7 @@
 #include <csignal>
 #include <filesystem>
 #include <random>
+#include <thread>
 #include <ctime>
 #include <fstream>
 #include <sstream>
@@ -47,7 +48,8 @@ void usage() {
     std::cout << "mcp-proxy-server " MCP_PROXY_VERSION "\n\n"
                  "Usage: mcp-proxy-server [--config FILE] [options]\n"
                  "       mcp-proxy-server [--config FILE] --gen-client-key CLIENT [--days N]\n"
-                 "       mcp-proxy-server [--config FILE] --check-config\n\n"
+                 "       mcp-proxy-server [--config FILE] --check-config\n"
+                 "       mcp-proxy-server [--config FILE] --reload-services [--service NAME] [--no-restart]\n\n"
                  "  --config FILE         main configuration (default: " MCP_PROXY_DEFAULT_CONFIG ")\n"
                  "  --host HOST           listen address (overrides listen.host)\n"
                  "  --port PORT           listen port (overrides listen.port)\n"
@@ -55,6 +57,9 @@ void usage() {
                  "  --gen-client-key NAME print a client key signed with secret_key_file and exit\n"
                  "  --days N              validity of the generated key (default: 0 = no expiry)\n"
                  "  --check-config        load the configuration and the enabled services, print them and exit\n"
+                 "  --reload-services     ask the running server to restart all its MCP services (or\n"
+                 "                        --service NAME) and reload their tools, then exit\n"
+                 "  --no-restart          with --reload-services: only reload the tool lists\n"
                  "  --log-level LEVEL     debug | info | warn | error (default: info)\n"
                  "  --version, --help\n";
 }
@@ -124,6 +129,109 @@ bool path_within(const std::filesystem::path& root, const std::filesystem::path&
     return true;
 }
 
+// Asks the server described by `cfg` (running on this machine) to reload its
+// services through POST /v1/reload, authenticated with a short-lived key.
+int reload_running_server(const ServerConfig& cfg, const std::string& key_secret, const std::string& service,
+                          bool restart) {
+    std::string host = cfg.host;
+    if (host.empty() || host == "0.0.0.0" || host == "::" || host == "*") host = "localhost";
+    std::string bearer;
+    if (!key_secret.empty()) {
+        bearer = make_client_key(key_secret, "local-admin", static_cast<int64_t>(std::time(nullptr)) + 300);
+    } else {
+        bearer = cfg.auth_token;
+    }
+    std::unique_ptr<httplib::Client> cli;
+    if (!cfg.public_key_file.empty()) {
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
+        // The server must present exactly the certificate of public_key_file.
+        std::shared_ptr<X509> expected;
+        if (BIO* bio = BIO_new_file(cfg.public_key_file.c_str(), "r")) {
+            expected.reset(PEM_read_bio_X509(bio, nullptr, nullptr, nullptr), X509_free);
+            BIO_free(bio);
+        }
+        if (!expected) {
+            std::cerr << "cannot read the certificate " << cfg.public_key_file << "\n";
+            return 1;
+        }
+        cli = std::make_unique<httplib::Client>("https://" + (host.find(':') != std::string::npos ? "[" + host + "]" : host) +
+                                                ":" + std::to_string(cfg.port));
+        cli->enable_server_certificate_verification(true);
+        cli->set_server_certificate_verifier([expected](SSL* ssl) {
+            X509* peer = SSL_get1_peer_certificate(ssl);
+            bool same = peer && X509_cmp(peer, expected.get()) == 0;
+            if (peer) X509_free(peer);
+            return same;
+        });
+#else
+        std::cerr << "this build has no TLS support\n";
+        return 1;
+#endif
+    } else {
+        cli = std::make_unique<httplib::Client>("http://" + (host.find(':') != std::string::npos ? "[" + host + "]" : host) +
+                                                ":" + std::to_string(cfg.port));
+    }
+    cli->set_connection_timeout(std::chrono::seconds(5));
+    cli->set_read_timeout(std::chrono::seconds(120));
+    httplib::Headers h;
+    if (!bearer.empty()) h.emplace("Authorization", "Bearer " + bearer);
+    json body{{"restart", restart}};
+    if (!service.empty()) body["server"] = service;
+    auto res = cli->Post("/v1/reload", h, body.dump(), "application/json");
+    if (!res) {
+        std::cerr << "cannot reach mcp-proxy-server on " << host << ":" << cfg.port << ": "
+                  << httplib::to_string(res.error()) << " (is it running?)\n";
+        return 1;
+    }
+    if (res->status != 200) {
+        json r = json::parse(res->body, nullptr, false);
+        std::string msg = r.is_object() && r.contains("error") && r["error"].is_object()
+                              ? r["error"].value("message", res->body)
+                              : res->body;
+        std::cerr << "reload failed (HTTP " << res->status << "): " << msg << "\n";
+        return 1;
+    }
+    // The services (re)connect in the background: wait until none is connecting.
+    json servers = json::array();
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        auto c = cli->Get("/v1/catalog", h);
+        if (!c || c->status != 200) {
+            std::cerr << "cannot read the server status after the reload\n";
+            return 1;
+        }
+        json cat = json::parse(c->body, nullptr, false);
+        servers = json::array();
+        bool pending = false;
+        if (cat.is_object() && cat.contains("servers") && cat["servers"].is_array()) {
+            for (const auto& e : cat["servers"]) {
+                if (!service.empty() && e.value("name", std::string()) != service) continue;
+                if (e.value("status", std::string()) == "connecting") pending = true;
+                servers.push_back(e);
+            }
+        }
+        if (!pending || std::chrono::steady_clock::now() > deadline) break;
+    }
+    bool ok = true;
+    if (servers.empty()) std::cout << "no services enabled\n";
+    for (const auto& e : servers) {
+        std::string status = e.value("status", std::string());
+        std::cout << e.value("name", std::string("?")) << ": " << status;
+        if (status == "ready") {
+            auto count = [&](const char* k) { return e.contains(k) && e[k].is_array() ? e[k].size() : size_t{0}; };
+            std::cout << " (" << count("tools") << " tools, " << count("resources") << " resources, "
+                      << count("prompts") << " prompts)";
+        } else if (status != "disabled") {
+            ok = false;
+            std::string err = e.contains("error") && e["error"].is_string() ? e["error"].get<std::string>() : "";
+            if (!err.empty()) std::cout << ": " << err;
+        }
+        std::cout << "\n";
+    }
+    return ok ? 0 : 3;
+}
+
 // ISO 8601 UTC time of a file.
 std::string iso_mtime(const std::filesystem::path& p) {
     std::error_code ec;
@@ -161,7 +269,8 @@ int main(int argc, char** argv) {
     std::string host, token, gen_client;
     int port = -1;
     long days = 0;
-    bool check_only = false;
+    bool check_only = false, reload_services = false, restart = true;
+    std::string reload_service;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -178,6 +287,9 @@ int main(int argc, char** argv) {
         else if (a == "--gen-client-key") gen_client = next();
         else if (a == "--days") days = std::atol(next().c_str());
         else if (a == "--check-config") check_only = true;
+        else if (a == "--reload-services") reload_services = true;
+        else if (a == "--service") reload_service = next();
+        else if (a == "--no-restart") restart = false;
         else if (a == "--log-level") {
             log::Level l;
             if (!log::parse_level(next(), l)) {
@@ -242,6 +354,8 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
+
+    if (reload_services) return reload_running_server(cfg, key_secret, reload_service, restart);
 
     if (check_only) {
         std::cout << "configuration " << config_path << ": ok\n"

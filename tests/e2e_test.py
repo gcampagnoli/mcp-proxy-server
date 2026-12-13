@@ -72,8 +72,8 @@ def expected_key(secret_pem, client, expires=0):
     return payload + "." + hmac.new(secret, payload.encode(), hashlib.sha256).hexdigest()
 
 
-def run(argv, **kw):
-    return subprocess.run(argv, capture_output=True, text=True, timeout=60, **kw)
+def run(argv, timeout=60, **kw):
+    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, **kw)
 
 
 class McpClient:
@@ -450,6 +450,25 @@ def main():
         status = text_of(client.call("proxy__status"))
         assert "alpha: ready" in status and "beta: ready" in status, status
         print("ok  proxy__reload / proxy__status")
+
+        # mcp-proxy-server --reload-services / mcp-proxy-services reload: restarts every service
+        client.drain()
+        r = run([a.server, "--config", cfg_path, "--reload-services"], timeout=150)
+        assert r.returncode == 0 and "alpha: ready" in r.stdout and "beta: ready" in r.stdout, (r.stdout, r.stderr)
+        client.wait_tools(lambda n: "alpha__echo" in n and "alpha__extra_1" not in n, timeout=20)  # alpha restarted
+        r = run([a.server, "--config", cfg_path, "--reload-services", "--service", "beta", "--no-restart"], timeout=150)
+        assert r.returncode == 0 and "beta: ready" in r.stdout and "alpha" not in r.stdout, (r.stdout, r.stderr)
+        r = run([a.server, "--config", cfg_path, "--reload-services", "--service", "nothere"], timeout=60)
+        assert r.returncode != 0 and "unknown server" in r.stderr, (r.stdout, r.stderr)
+        if scripts:
+            env = dict(os.environ, PATH=os.path.dirname(os.path.abspath(a.server)) + os.pathsep + os.environ["PATH"])
+            r = run([sh, os.path.join(scripts, "mcp-proxy-services"), "-C", confdir, "reload"], env=env, timeout=150)
+            assert r.returncode == 0 and "alpha: ready" in r.stdout and "beta: ready" in r.stdout, (r.stdout, r.stderr)
+            r = run([sh, os.path.join(scripts, "mcp-proxy-services"), "-C", confdir, "reload", "-n", "beta"], env=env,
+                    timeout=150)
+            assert r.returncode == 0 and "beta: ready" in r.stdout, (r.stdout, r.stderr)
+        assert text_of(client.call("alpha__echo", {"text": "again"})) == "alpha:again"
+        print("ok  --reload-services" + (" / mcp-proxy-services reload" if scripts else ""))
 
         client.drain()
         client.request("tools/call", {"name": "alpha__crash", "arguments": {}})

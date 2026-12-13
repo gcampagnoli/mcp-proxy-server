@@ -6,6 +6,10 @@
 # <name>.json in mcp-available.d (Claude "mcpServers" format); enabling it
 # links it into mcp-enabled.d. The running server notices the change within a
 # few seconds and starts or stops the MCP servers it defines.
+#
+# "reload" restarts the MCP services of the running server (all of them, or
+# the ones named) and reloads their tools, e.g. after updating an MCP server;
+# the clients see the new tools right away.
 
 set -u
 
@@ -16,6 +20,9 @@ usage() {
 usage: mcp-proxy-services [-C CONFDIR] enable SERVICE...
        mcp-proxy-services [-C CONFDIR] disable SERVICE...
        mcp-proxy-services [-C CONFDIR] list
+       mcp-proxy-services [-C CONFDIR] reload [-n] [SERVICE...]
+           restart all services (or the ones named) of the running server;
+           -n only reloads their tool lists without restarting them
 
 CONFDIR defaults to $confdir (or \$MCP_PROXY_CONFDIR).
 EOF
@@ -55,9 +62,39 @@ service_name() {
 	printf '%s\n' "$n"
 }
 
+# Asks the running server to reload, through mcp-proxy-server --reload-services
+# (it reads the configuration and signs a short-lived key: run it as root).
+reload_services() {
+	restart=
+	if [ "${1:-}" = "-n" ]; then
+		restart=--no-restart
+		shift
+	fi
+	server=@MCP_PROXY_BINDIR@/mcp-proxy-server
+	[ -x "$server" ] || server=$(command -v mcp-proxy-server) || {
+		echo "mcp-proxy-services: mcp-proxy-server not found" >&2
+		return 1
+	}
+	config=$confdir/mcp-proxy-server.json
+	if [ $# -eq 0 ]; then
+		"$server" --config "$config" --reload-services $restart
+		return
+	fi
+	status=0
+	for arg in "$@"; do
+		n=$(service_name "$arg") || { status=1; continue; }
+		"$server" --config "$config" --reload-services --service "$n" $restart || status=1
+	done
+	return $status
+}
+
 rc=0
 changed=0
 case $cmd in
+	reload)
+		reload_services "$@"
+		exit
+		;;
 	enable)
 		[ $# -ge 1 ] || usage
 		for arg in "$@"; do
