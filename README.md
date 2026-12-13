@@ -55,6 +55,11 @@ Il client esporta inoltre due tool propri:
   da questo computer al server (in `upload_dir/<nome client>/remote_path`) e
   restituisce il percorso assoluto sul server, da passare ai tool degli MCP
   remoti (che non vedono i file locali del client).
+  Il servizio `filesystem` fornito permette sia `/srv/mcp/files` sia
+  `upload_dir`, così i suoi tool leggono e scrivono i file caricati e possono
+  creare sottocartelle in quella del client; gli altri MCP che devono usare i
+  file caricati vanno configurati allo stesso modo (permettono l'accesso alle
+  cartelle di tutti i client).
 - **`proxy__download`** `{remote_path, local_path, overwrite?}` – scarica sul
   computer locale un file della cartella del client sul server
   (`upload_dir/<nome client>/`, restituita da `proxy__upload` come `clientDir`):

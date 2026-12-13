@@ -138,7 +138,15 @@ if(NOT WIN32)
     endforeach()
     configure_file(etc/mcp-proxy-server.json.in ${CMAKE_CURRENT_BINARY_DIR}/mcp-proxy-server.json @ONLY)
     install(FILES ${CMAKE_CURRENT_BINARY_DIR}/mcp-proxy-server.json DESTINATION ${MCP_PROXY_CONFDIR})
-    install(DIRECTORY etc/mcp-available.d DESTINATION ${MCP_PROXY_CONFDIR})
+    # *.json.in services get the installation paths (e.g. the upload directory).
+    install(DIRECTORY etc/mcp-available.d DESTINATION ${MCP_PROXY_CONFDIR} PATTERN "*.in" EXCLUDE)
+    file(GLOB _service_templates RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}/etc/mcp-available.d
+         ${CMAKE_CURRENT_SOURCE_DIR}/etc/mcp-available.d/*.json.in)
+    foreach(_t IN LISTS _service_templates)
+        string(REGEX REPLACE "\\.in$" "" _out "${_t}")
+        configure_file(etc/mcp-available.d/${_t} ${CMAKE_CURRENT_BINARY_DIR}/mcp-available.d/${_out} @ONLY)
+        install(FILES ${CMAKE_CURRENT_BINARY_DIR}/mcp-available.d/${_out} DESTINATION ${MCP_PROXY_CONFDIR}/mcp-available.d)
+    endforeach()
     install(DIRECTORY DESTINATION ${MCP_PROXY_CONFDIR}/mcp-enabled.d)
     install(DIRECTORY DESTINATION ${MCP_PROXY_UPLOAD_DIR}
         DIRECTORY_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE)
