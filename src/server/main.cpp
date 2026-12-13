@@ -15,6 +15,11 @@
 #include "server/registry.hpp"
 
 #include <httplib.h>
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
+#include <openssl/err.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -144,25 +149,32 @@ int reload_running_server(const ServerConfig& cfg, const std::string& key_secret
     std::unique_ptr<httplib::Client> cli;
     if (!cfg.public_key_file.empty()) {
 #ifdef CPPHTTPLIB_OPENSSL_SUPPORT
-        // The server must present exactly the certificate of public_key_file.
-        std::shared_ptr<X509> expected;
+        // Trust exactly the certificate of public_key_file (PARTIAL_CHAIN makes
+        // it a trust anchor even when a CA signed it); no hostname check, as
+        // the listen address rarely matches the certificate's names. Only
+        // set_ca_cert_store is used: the verifier callback API differs
+        // between cpp-httplib releases.
+        X509_STORE* store = X509_STORE_new();
+        bool loaded = false;
         if (BIO* bio = BIO_new_file(cfg.public_key_file.c_str(), "r")) {
-            expected.reset(PEM_read_bio_X509(bio, nullptr, nullptr, nullptr), X509_free);
+            while (X509* cert = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr)) {
+                if (X509_STORE_add_cert(store, cert) == 1) loaded = true;
+                X509_free(cert);
+            }
+            ERR_clear_error();  // end of file
             BIO_free(bio);
         }
-        if (!expected) {
+        if (!store || !loaded) {
+            if (store) X509_STORE_free(store);
             std::cerr << "cannot read the certificate " << cfg.public_key_file << "\n";
             return 1;
         }
+        X509_STORE_set_flags(store, X509_V_FLAG_PARTIAL_CHAIN);
         cli = std::make_unique<httplib::Client>("https://" + (host.find(':') != std::string::npos ? "[" + host + "]" : host) +
                                                 ":" + std::to_string(cfg.port));
+        cli->set_ca_cert_store(store);  // takes ownership
         cli->enable_server_certificate_verification(true);
-        cli->set_server_certificate_verifier([expected](SSL* ssl) {
-            X509* peer = SSL_get1_peer_certificate(ssl);
-            bool same = peer && X509_cmp(peer, expected.get()) == 0;
-            if (peer) X509_free(peer);
-            return same;
-        });
+        cli->enable_server_hostname_verification(false);
 #else
         std::cerr << "this build has no TLS support\n";
         return 1;
@@ -180,7 +192,11 @@ int reload_running_server(const ServerConfig& cfg, const std::string& key_secret
     auto res = cli->Post("/v1/reload", h, body.dump(), "application/json");
     if (!res) {
         std::cerr << "cannot reach mcp-proxy-server on " << host << ":" << cfg.port << ": "
-                  << httplib::to_string(res.error()) << " (is it running?)\n";
+                  << httplib::to_string(res.error())
+                  << (res.error() == httplib::Error::SSLServerVerification
+                          ? " (the server there does not present " + cfg.public_key_file + ")"
+                          : std::string(" (is it running?)"))
+                  << "\n";
         return 1;
     }
     if (res->status != 200) {
