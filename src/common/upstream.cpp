@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Giovanni Campagnoli
-#include "server/upstream.hpp"
+#include "common/upstream.hpp"
 
 #include "common/log.hpp"
 #include "common/process.hpp"
@@ -49,6 +49,71 @@ json Upstream::list_all(const std::string& method, const std::string& key, Milli
         }
     }
     return all;
+}
+
+json CatalogLists::to_json() const {
+    return {{"tools", tools}, {"resources", resources}, {"resourceTemplates", templates}, {"prompts", prompts}};
+}
+
+CatalogLists CatalogLists::from_json(const json& j) {
+    CatalogLists l;
+    auto take = [&](const char* key, json& out) {
+        if (j.is_object() && j.contains(key) && j[key].is_array()) out = j[key];
+    };
+    take("tools", l.tools);
+    take("resources", l.resources);
+    take("resourceTemplates", l.templates);
+    take("prompts", l.prompts);
+    return l;
+}
+
+CatalogLists fetch_lists(Upstream& up, Millis timeout) {
+    CatalogLists l;
+    const json& caps = up.capabilities();
+    bool none_declared = !caps.contains("tools") && !caps.contains("resources") && !caps.contains("prompts");
+    auto fetch = [&](const char* cap, const char* method, const char* key, json& out, bool optional) {
+        bool declared = caps.contains(cap);
+        if (!declared && !none_declared) return;
+        try {
+            out = up.list_all(method, key, timeout);
+        } catch (const RpcError& e) {
+            if (declared && !optional && e.code() != rpc::MethodNotFound) throw;
+        }
+    };
+    fetch("tools", "tools/list", "tools", l.tools, false);
+    fetch("resources", "resources/list", "resources", l.resources, false);
+    fetch("resources", "resources/templates/list", "resourceTemplates", l.templates, true);
+    fetch("prompts", "prompts/list", "prompts", l.prompts, false);
+    return l;
+}
+
+PoolSpec parse_pool(const json& spec) {
+    PoolSpec p;
+    if (!spec.is_object() || !spec.contains("pool")) return p;
+    const json& j = spec["pool"];
+    if (!j.is_object()) throw std::invalid_argument("'pool' must be an object");
+    p.present = true;
+    p.concurrency = 1;
+    auto count = [&](const char* key, int def, int lo, int hi, bool allow_auto) -> int {
+        if (!j.contains(key)) return def;
+        const json& v = j[key];
+        if (allow_auto && v.is_string() && v.get<std::string>() == "auto") return -1;
+        if (!v.is_number_integer() || v.get<int64_t>() < lo || v.get<int64_t>() > hi)
+            throw std::invalid_argument(std::string("pool.") + key + " must be " + (allow_auto ? "\"auto\" or " : "") +
+                                        "an integer within " + std::to_string(lo) + ".." + std::to_string(hi));
+        return v.get<int>();
+    };
+    p.instances = count("instances", 1, 0, 64, true);
+    p.concurrency = count("concurrency", 1, 0, 1024, false);
+    p.ram_mb = count("ram_mb", 512, 1, 1 << 20, false);
+    p.worker_instances = count("worker_instances", -1, 1, 64, true);
+    if (j.contains("workers")) {
+        if (!j["workers"].is_boolean()) throw std::invalid_argument("pool.workers must be true or false");
+        p.workers = j["workers"].get<bool>();
+    }
+    if (p.instances == 0 && !p.workers)
+        throw std::invalid_argument("pool.instances is 0 and pool.workers is false: nothing would run the service");
+    return p;
 }
 
 // ----------------------------------------------------------------- stdio ---

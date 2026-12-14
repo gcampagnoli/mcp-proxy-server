@@ -71,6 +71,10 @@ Il client esporta inoltre due tool propri:
   del client sul server (o di una sua sottocartella): percorso relativo, tipo,
   dimensione e data di modifica (UTC). Ricorsivo per default; i link che
   portano fuori dalla cartella non vengono mostrati.
+- **`proxy__nodes`** – elenca le macchine che eseguono gli MCP: il server e i
+  nodi worker collegati, con il benchmark di ciascuno (CPU, RAM libera/totale,
+  velocità di CPU e memoria, punteggio rispetto al server = 100), le chiamate in
+  corso e i processi che ognuno esegue per ogni servizio.
 
 (prefisso modificabile con `--local-prefix`, disattivabili con `--no-local-tools`).
 
@@ -134,6 +138,8 @@ I percorsi relativi sono risolti rispetto alla cartella del file.
 | `max_workers`           | `32`          | numero massimo di richieste servite in parallelo (thread di lavoro, 4–4096); ogni client connesso ne occupa uno con il long-poll degli aggiornamenti |
 | `services_dir`          | –             | cartella dei servizi abilitati (`mcp-enabled.d`) |
 | `revoked_clients`       | `[]`          | nomi dei client le cui chiavi vengono rifiutate |
+| `workers.allowed_clients` | `[]`        | client che possono collegarsi come nodi worker (`"*"` = tutti); vuoto = worker disattivati |
+| `benchmark_ms`          | `1500`        | durata del benchmark della macchina all'avvio (0 = nessun benchmark) |
 | `upload_dir`            | –             | cartella dei file caricati con `proxy__upload`, una sottocartella per client (installata: `/srv/mcp/files`, la cartella del servizio `filesystem`); assente = upload rifiutati |
 | `max_upload_mb`         | `100`         | dimensione massima di un file caricato |
 | `max_download_mb`       | `100`         | dimensione massima di un file scaricato |
@@ -144,8 +150,9 @@ I percorsi relativi sono risolti rispetto alla cartella del file.
 | `connect_timeout_ms`    | `30000`       | timeout di initialize e delle liste |
 | `mcpServers`            | –             | server definiti direttamente qui, come nei file dei servizi |
 
-`listen`, chiavi e `max_workers` sono letti all'avvio; servizi abilitati,
-`revoked_clients` e timeout vengono applicati a caldo (controllo ogni 2 s).
+`listen`, chiavi, `max_workers` e `benchmark_ms` sono letti all'avvio; servizi
+abilitati, `pool`, `revoked_clients`, `workers.allowed_clients` e timeout vengono
+applicati a caldo (controllo ogni 2 s).
 
 ### Servizi: mcp-available.d e mcp-enabled.d
 
@@ -198,6 +205,90 @@ Anche i pacchetti dei server MCP possono installare il proprio servizio in
 possono simulare un netlist passato come testo (`ngspice__simulate`) o caricato con
 `proxy__upload` (`ngspice__simulate_file` con il percorso restituito, `save_raw` per
 riprendere i risultati completi con `proxy__download`).
+
+### Pool di processi e nodi worker
+
+Senza altre indicazioni ogni servizio è un solo processo che riceve tutte le
+chiamate insieme. Con la chiave `pool` nel file del servizio diventa un pool di
+processi dello stesso MCP, gestito come un pool di thread: ogni processo
+accetta `concurrency` chiamate alla volta, una chiamata prende uno slot libero
+e, se sono tutti occupati, attende in coda (fino al proprio timeout).
+
+```json
+{
+  "mcpServers": {
+    "freerouting": {
+      "command": "/usr/bin/freerouting-mcp",
+      "pool": {
+        "instances": 2,
+        "concurrency": 1,
+        "ram_mb": 2048,
+        "workers": true,
+        "worker_instances": "auto"
+      }
+    }
+  }
+}
+```
+
+| Chiave di `pool` | Default | Significato |
+|---|---|---|
+| `instances` | `1` | processi sul server (0–64, `"auto"`); `0` = solo sui nodi worker |
+| `concurrency` | `1` | chiamate in parallelo per processo (`0` = illimitate) |
+| `ram_mb` | `512` | memoria che serve a un processo: con `"auto"` i processi sono uno per CPU logica, ma non più di quanti ne stanno nell'80% della RAM libera |
+| `workers` | `false` | anche i nodi worker possono eseguire il servizio |
+| `worker_instances` | `"auto"` | processi su ogni nodo worker (1–64, `"auto"`) |
+
+**Nodi worker.** Un altro `mcp-proxy-client`, avviato con `--worker`, si collega
+al server come slave: misura CPU e RAM della propria macchina, si registra,
+riceve dal server le definizioni dei servizi con `pool.workers: true`, li avvia
+in locale e da quel momento esegue una parte delle loro chiamate. La
+connessione parte sempre dal worker (long-poll HTTPS), quindi il worker può
+stare dietro NAT o firewall.
+
+```sh
+# sul server: generare una chiave per il worker e abilitarla
+mcp-proxy-keygen worker-officina
+#   /etc/mcp-proxy-server/mcp-proxy-server.json:
+#   "workers": { "allowed_clients": ["worker-officina"] }
+
+# sulla macchina worker (servono gli stessi comandi dei servizi, es. freerouting-mcp)
+mcp-proxy-client --server https://server:8765 --ca-cert server.crt \
+    --token mcpk1.worker-officina.0.… --worker [--name officina] \
+    [--services freerouting,ngspice] [--instances N]
+```
+
+**Benchmark e scelta della macchina.** Server e worker misurano all'avvio la
+propria macchina: CPU logiche e modello, RAM totale e libera, throughput
+SHA-256 su un thread e su tutti i core, banda di memoria (`--benchmark` su
+entrambi i programmi stampa il risultato). Il punteggio di un worker è relativo
+al server (= 100): 60% CPU multi-core, 25% CPU single-thread, 15% memoria. Ogni
+chiamata va allo slot libero della macchina più veloce, cioè quella con la
+CPU single-thread migliore, rallentata in proporzione quando esegue già più
+chiamate di quante CPU abbia; la RAM libera limita quanti processi vengono
+avviati (`"auto"`). `proxy__nodes` e `GET /v1/nodes` mostrano benchmark, carico,
+chiamate completate e fallite di ogni nodo; `proxy__status` mostra per ogni
+servizio processi pronti, slot, chiamate in corso e in coda.
+
+Un servizio con `instances: 0` esiste solo finché è collegato almeno un worker
+che lo esegue (l'elenco dei suoi tool arriva dal worker). Se un worker si
+ferma (`SIGINT`/`SIGTERM`, Ctrl+C/Ctrl+Break) si cancella dal server; se sparisce
+senza farlo viene rimosso dopo 15 s senza contatti. Le chiamate che non gli
+erano ancora state consegnate passano a un'altra macchina; quelle in corso
+falliscono con un errore. Se il server si riavvia, il worker si registra di
+nuovo da solo; se cambiano i servizi per i worker, li riavvia.
+
+> **Sicurezza.** Il server invia ai worker la definizione completa dei servizi
+> (comando, argomenti e variabili d'ambiente, comprese eventuali chiavi API) e
+> il worker esegue quei comandi: abilitare solo client fidati in
+> `workers.allowed_clients`, usare `--ca-cert` sul worker e non marcare
+> `workers: true` servizi che lavorano su file del server (come `filesystem`).
+>
+> **Thread.** Ogni chiamata in corso o in coda occupa un thread HTTP del server,
+> così come il long-poll di ogni client e di ogni worker. Il server riserva i
+> thread per i long-poll e per i risultati dei worker e rifiuta le chiamate
+> oltre il limite: con molti client, worker o chiamate parallele aumentare
+> `max_workers`.
 
 ### Chiavi
 
@@ -265,6 +356,13 @@ legacy non è supportato.
 | `GET /v1/download` | `?path=REL\|ASSOLUTO` (solo dentro `upload_dir/<client>`, anche seguendo i link) | contenuto del file, header `X-Server-Path` e `X-Content-SHA256`; 400/403 percorso non valido o esterno, 404 inesistente, 413 troppo grande |
 | `GET /v1/files` | `?path=SOTTOCARTELLA&recursive=0\|1` | `{root, path, entries: [{path, type, size, modified}], truncated}` (max 5000 voci) |
 | `POST /v1/reload` | `{server?, restart?}` | `{version}` |
+| `GET /v1/nodes` | | `{server: {name, benchmark, score, busy, services}, workers: [{id, name, client, address, benchmark, score, busy, queued, completed, failed, services}], servicesForWorkers}` |
+| `POST /v1/workers/register` | `{name, version, benchmark, id?}` (client in `workers.allowed_clients`, altrimenti 403) | `{id, services, servicesSig, pollTimeoutSec, score, reference}` |
+| `POST /v1/workers/poll` | `{id, servicesSig, waitSec, ramAvailableMB, services: {NOME: {status, capacity, instances, lists?}}}` | `{jobs: [{job, server, method, params, timeoutMs}], servicesSig}`; 404 = registrarsi di nuovo |
+| `POST /v1/workers/result` | `{id, job, result}` oppure `{id, job, error}` | `{ok}` |
+| `POST /v1/workers/unregister` | `{id}` | `{ok}` |
+
+In `GET /v1/catalog` ogni server ha anche `pool: {instances, ready, slots, busy, queued, workersAllowed, workers}`.
 
 ## Client
 
@@ -298,6 +396,10 @@ verifica del certificato), `--separator`, `--local-prefix`, `--no-local-tools`,
 `--timeout-ms`, `--log-level`. I log vanno su stderr; stdout è riservato al
 protocollo MCP.
 
+Modalità worker (vedi [Pool di processi e nodi worker](#pool-di-processi-e-nodi-worker)):
+`--worker`, `--name NOME`, `--services A,B`, `--instances N`, `--bench-ms N`.
+`--benchmark` misura la macchina, stampa il risultato in JSON ed esce.
+
 Se il server remoto non è raggiungibile il client parte comunque (con i soli
 tool locali), riprova con backoff e notifica l'host quando i tool arrivano.
 Gli errori di trasporto in `tools/call` vengono restituiti come risultato con
@@ -316,7 +418,11 @@ non valido, `proxy__reload`, `proxy__status`, `proxy__upload` (sottocartelle,
 sovrascrittura, percorsi non sicuri, limite di dimensione, lettura del file da
 parte di un tool remoto), `proxy__download` (file scritto da un tool remoto,
 percorsi relativi e assoluti, sovrascrittura, percorsi esterni, fuga tramite
-symlink), `proxy__files` (elenco ricorsivo, sottocartella, percorsi esterni), riconnessione dopo un crash.
+symlink), `proxy__files` (elenco ricorsivo, sottocartella, percorsi esterni), riconnessione dopo un crash,
+pool di processi (chiamate in coda su slot limitati, processi distinti), benchmark
+del server, nodo worker (client non autorizzato rifiutato, registrazione con
+benchmark, chiamate distribuite fra server e worker, servizio eseguito solo dai
+worker, `proxy__nodes`, cancellazione all'arresto del worker).
 Con `--scripts-dir` (impostato da `ctest` su Linux) usa anche gli script
 `mcp-proxy-services`, `mcp-proxy-keygen` e `mcp-proxy-gen-tls`.
 
@@ -337,11 +443,12 @@ di quelle che mette a disposizione di altri tramite rete (ad esempio un
 ## Struttura
 
 ```
-src/common/   JSON-RPC, log, URL, processi figli (Win32 job object / POSIX fork)
-src/server/   upstream stdio/HTTP, registry con versioni e hot-reload, API HTTP, chiavi
+src/common/   JSON-RPC, log, URL, processi figli (Win32 job object / POSIX fork),
+              upstream stdio/HTTP e impostazioni pool, benchmark CPU/RAM
+src/server/   registry con pool, nodi worker, versioni e hot-reload, API HTTP, chiavi
 src/common/crypto.*  SHA-256/HMAC e chiavi dei client
 scripts/      mcp-proxy-services, mcp-proxy-keygen, mcp-proxy-gen-tls
 etc/          configurazione installata e servizi d'esempio
-src/client/   client dell'API, server MCP stdio con prefissi e notifiche
+src/client/   client dell'API, server MCP stdio con prefissi e notifiche, nodo worker
 tests/        test end-to-end e MCP finti
 ```

@@ -70,6 +70,7 @@ private:
     json tool_upload(const json& args);
     json tool_download(const json& args);
     json tool_files(const json& args);
+    json tool_nodes();
 
     bool refresh_catalog();
     Built build(const json& catalog) const;

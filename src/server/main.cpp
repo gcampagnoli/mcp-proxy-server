@@ -8,7 +8,11 @@
 //   GET  /v1/events?since=N&timeout=S    long poll: returns {version} once it differs from N
 //   POST /v1/call    {server, method, params, timeout_ms?}  -> {result} | {error}
 //   POST /v1/reload  {server?, restart?}                    -> {version}
+//   POST /v1/upload, GET /v1/download, GET /v1/files        file transfer (upload_dir)
+//   GET  /v1/nodes                       this machine and the worker nodes, benchmarks, load
+//   POST /v1/workers/register|poll|result|unregister       worker nodes (mcp-proxy-client --worker)
 
+#include "common/bench.hpp"
 #include "common/crypto.hpp"
 #include "common/jsonrpc.hpp"
 #include "common/log.hpp"
@@ -26,6 +30,7 @@
 #include <cctype>
 #include <csignal>
 #include <filesystem>
+#include <functional>
 #include <random>
 #include <thread>
 #include <ctime>
@@ -54,7 +59,8 @@ void usage() {
                  "Usage: mcp-proxy-server [--config FILE] [options]\n"
                  "       mcp-proxy-server [--config FILE] --gen-client-key CLIENT [--days N]\n"
                  "       mcp-proxy-server [--config FILE] --check-config\n"
-                 "       mcp-proxy-server [--config FILE] --reload-services [--service NAME] [--no-restart]\n\n"
+                 "       mcp-proxy-server [--config FILE] --reload-services [--service NAME] [--no-restart]\n"
+                 "       mcp-proxy-server --benchmark [--bench-ms N]\n\n"
                  "  --config FILE         main configuration (default: " MCP_PROXY_DEFAULT_CONFIG ")\n"
                  "  --host HOST           listen address (overrides listen.host)\n"
                  "  --port PORT           listen port (overrides listen.port)\n"
@@ -65,6 +71,8 @@ void usage() {
                  "  --reload-services     ask the running server to restart all its MCP services (or\n"
                  "                        --service NAME) and reload their tools, then exit\n"
                  "  --no-restart          with --reload-services: only reload the tool lists\n"
+                 "  --benchmark           measure CPU and memory of this machine, print the result and exit\n"
+                 "  --bench-ms N          duration of --benchmark (default: 3000)\n"
                  "  --log-level LEVEL     debug | info | warn | error (default: info)\n"
                  "  --version, --help\n";
 }
@@ -285,7 +293,8 @@ int main(int argc, char** argv) {
     std::string host, token, gen_client;
     int port = -1;
     long days = 0;
-    bool check_only = false, reload_services = false, restart = true;
+    bool check_only = false, reload_services = false, restart = true, benchmark = false;
+    int bench_ms = 3000;
     std::string reload_service;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -306,6 +315,8 @@ int main(int argc, char** argv) {
         else if (a == "--reload-services") reload_services = true;
         else if (a == "--service") reload_service = next();
         else if (a == "--no-restart") restart = false;
+        else if (a == "--benchmark") benchmark = true;
+        else if (a == "--bench-ms") bench_ms = std::atoi(next().c_str());
         else if (a == "--log-level") {
             log::Level l;
             if (!log::parse_level(next(), l)) {
@@ -324,6 +335,11 @@ int main(int argc, char** argv) {
             usage();
             return 2;
         }
+    }
+
+    if (benchmark) {
+        std::cout << run_benchmark(bench_ms).to_json().dump(2) << std::endl;
+        return 0;
     }
 
     ServerConfig cfg;
@@ -379,12 +395,26 @@ int main(int argc, char** argv) {
                   << cfg.port << ", max_workers " << cfg.max_workers << "\n"
                   << "client keys: " << (key_secret.empty() ? "off" : "on")
                   << ", shared token: " << (cfg.auth_token.empty() ? "off" : "on") << "\n"
-                  << "services_dir: " << (cfg.services_dir.empty() ? "-" : cfg.services_dir) << "\n";
+                  << "services_dir: " << (cfg.services_dir.empty() ? "-" : cfg.services_dir) << "\n"
+                  << "worker nodes: ";
+        if (cfg.worker_clients.empty()) {
+            std::cout << "off";
+        } else {
+            for (size_t i = 0; i < cfg.worker_clients.size(); ++i) std::cout << (i ? ", " : "") << cfg.worker_clients[i];
+        }
+        std::cout << "\n";
         for (const auto& [name, spec] : cfg.servers) {
             std::cout << "  " << name << ": "
                       << (spec.contains("url") ? "http " + spec["url"].get<std::string>()
                                                : "stdio " + spec.value("command", std::string()))
-                      << (spec.value("disabled", false) ? " (disabled)" : "") << "\n";
+                      << (spec.value("disabled", false) ? " (disabled)" : "");
+            PoolSpec p = parse_pool(spec);
+            if (p.present) {
+                std::cout << " [pool: " << (p.instances < 0 ? std::string("auto") : std::to_string(p.instances))
+                          << " process(es) x " << (p.concurrency == 0 ? std::string("unlimited") : std::to_string(p.concurrency))
+                          << " call(s)" << (p.workers ? ", worker nodes too" : "") << "]";
+            }
+            std::cout << "\n";
         }
         return 0;
     }
@@ -718,6 +748,50 @@ int main(int argc, char** argv) {
                         {"path", dir.lexically_relative(croot).generic_u8string()},
                         {"entries", entries},
                         {"truncated", truncated}});
+    });
+
+    svr->Get("/v1/nodes", [&](const httplib::Request&, httplib::Response& res) { send_json(res, registry.nodes()); });
+
+    // Worker nodes: mcp-proxy-client --worker registers with its benchmark,
+    // receives the specs of the services marked pool.workers, then long-polls
+    // for calls and posts their results.
+    auto worker_endpoint = [&](const httplib::Request& req, httplib::Response& res,
+                               const std::function<json(const std::string&, const json&)>& fn) {
+        json body = req.body.empty() ? json::object() : json::parse(req.body, nullptr, false);
+        if (body.is_discarded() || !body.is_object()) {
+            send_error(res, 400, rpc::InvalidRequest, "expected a JSON object");
+            return;
+        }
+        try {
+            send_json(res, fn(client_of(req), body));
+        } catch (const WorkerApiError& e) {
+            send_error(res, e.status, rpc::InvalidRequest, e.what());
+        } catch (const std::exception& e) {
+            send_error(res, 500, rpc::InternalError, e.what());
+        }
+    };
+    svr->Post("/v1/workers/register", [&](const httplib::Request& req, httplib::Response& res) {
+        worker_endpoint(req, res, [&](const std::string& client, const json& body) {
+            return registry.worker_register(client, req.remote_addr, body);
+        });
+    });
+    svr->Post("/v1/workers/poll", [&](const httplib::Request& req, httplib::Response& res) {
+        worker_endpoint(req, res, [&](const std::string& client, const json& body) {
+            int wait = body.contains("waitSec") && body["waitSec"].is_number_integer() ? body["waitSec"].get<int>() : 20;
+            return registry.worker_poll(client, body, std::chrono::seconds(std::max(0, std::min(wait, 20))));
+        });
+    });
+    svr->Post("/v1/workers/result", [&](const httplib::Request& req, httplib::Response& res) {
+        worker_endpoint(req, res, [&](const std::string& client, const json& body) {
+            registry.worker_result(client, body);
+            return json{{"ok", true}};
+        });
+    });
+    svr->Post("/v1/workers/unregister", [&](const httplib::Request& req, httplib::Response& res) {
+        worker_endpoint(req, res, [&](const std::string& client, const json& body) {
+            registry.worker_unregister(client, body);
+            return json{{"ok", true}};
+        });
     });
 
     svr->Post("/v1/reload", [&](const httplib::Request& req, httplib::Response& res) {

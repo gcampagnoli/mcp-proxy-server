@@ -154,6 +154,15 @@ json ProxyClient::local_tool_defs() const {
              {"recursive",
               {{"type", "boolean"}, {"description", "Include subdirectories' contents (default: true)"}}}}}}},
          {"annotations", {{"readOnlyHint", true}, {"openWorldHint", true}}}});
+    tools.push_back(
+        {{"name", local_name("nodes")},
+         {"title", "Machines of the MCP proxy"},
+         {"description",
+          "List the machines that run the remote MCP servers: the proxy server and the worker nodes connected to "
+          "it, with the benchmark of each (CPUs, free/total RAM, CPU and memory speed, score relative to the "
+          "server = 100), how many calls each is running, and the processes each runs for every service."},
+         {"inputSchema", {{"type", "object"}, {"properties", json::object()}}},
+         {"annotations", {{"readOnlyHint", true}, {"openWorldHint", true}}}});
     return tools;
 }
 
@@ -436,6 +445,7 @@ json ProxyClient::do_tools_call(const json& params) {
     if (opt_.local_tools && name == local_name("upload")) return tool_upload(args);
     if (opt_.local_tools && name == local_name("download")) return tool_download(args);
     if (opt_.local_tools && name == local_name("files")) return tool_files(args);
+    if (opt_.local_tools && name == local_name("nodes")) return tool_nodes();
 
     auto route = find_route(true, name);
     if (!route) throw RpcError(rpc::InvalidParams, "unknown tool: " + name);
@@ -531,9 +541,74 @@ json ProxyClient::tool_status() {
            << " prompts";
         std::string err = s.value("error", std::string());
         if (!err.empty()) os << " - " << err;
+        if (s.contains("pool") && s["pool"].is_object()) {
+            const json& p = s["pool"];
+            os << " - pool: " << p.value("ready", 0) << "/" << p.value("instances", 0) << " local process(es)";
+            if (p.contains("workers") && p["workers"].is_array() && !p["workers"].empty())
+                os << " + " << p["workers"].size() << " worker node(s)";
+            os << ", slots " << (p.contains("slots") ? p["slots"].dump() : std::string("?")) << ", busy "
+               << p.value("busy", 0) << ", queued " << p.value("queued", 0);
+        }
         os << "\n";
     }
     return text_result(os.str());
+}
+
+namespace {
+
+void describe_bench(std::ostream& os, const json& b) {
+    os << b.value("cpus", 0) << " CPUs";
+    std::string model = b.value("cpuModel", std::string());
+    if (!model.empty()) os << " (" << model << ")";
+    os << ", RAM " << b.value("ramAvailableMB", 0) << "/" << b.value("ramTotalMB", 0) << " MB free, CPU "
+       << b.value("cpuSingleMBps", 0.0) << " MB/s single / " << b.value("cpuMultiMBps", 0.0)
+       << " MB/s all cores, memory " << b.value("memGBps", 0.0) << " GB/s";
+}
+
+}  // namespace
+
+json ProxyClient::tool_nodes() {
+    json n;
+    try {
+        n = api_.nodes();
+    } catch (const std::exception& e) {
+        return text_result(std::string("cannot read the nodes: ") + e.what(), true);
+    }
+    std::ostringstream os;
+    const json server = n.value("server", json::object());
+    os << "server " << server.value("name", std::string("?")) << ": ";
+    describe_bench(os, server.value("benchmark", json::object()));
+    os << (server.value("benchmarked", false) ? ", score 100" : ", not benchmarked") << ", busy "
+       << server.value("busy", 0) << "\n";
+    const json server_services = server.value("services", json::object());
+    for (auto& [name, sv] : server_services.items()) {
+        os << "  " << name << ": " << sv.value("ready", 0) << "/" << sv.value("instances", 0) << " process(es), busy "
+           << sv.value("busy", 0) << ", calls " << sv.value("calls", 0) << ", queued " << sv.value("queued", 0) << "\n";
+    }
+    const json workers = n.value("workers", json::array());
+    if (workers.empty()) {
+        os << (n.value("workersAllowed", false) ? "no worker nodes connected\n"
+                                                : "worker nodes are off on this server (workers.allowed_clients)\n");
+    }
+    for (const auto& w : workers) {
+        os << "worker " << w.value("name", std::string("?")) << " (client " << w.value("client", std::string("?"))
+           << ", " << w.value("address", std::string("?")) << "): ";
+        describe_bench(os, w.value("benchmark", json::object()));
+        os << ", score " << (w.contains("score") && w["score"].is_number() ? w["score"].dump() : std::string("?"))
+           << ", busy " << w.value("busy", 0) << ", done " << w.value("completed", 0) << ", failed "
+           << w.value("failed", 0) << "\n";
+        const json services = w.value("services", json::object());
+        for (auto& [name, sv] : services.items()) {
+            os << "  " << name << ": " << sv.value("status", std::string("?")) << ", " << sv.value("instances", 0)
+               << " process(es), " << sv.value("capacity", 0) << " slots, busy " << sv.value("busy", 0);
+            std::string err = sv.value("error", std::string());
+            if (!err.empty()) os << " - " << err;
+            os << "\n";
+        }
+    }
+    json result = text_result(os.str());
+    result["structuredContent"] = n;
+    return result;
 }
 
 json ProxyClient::tool_upload(const json& args) {

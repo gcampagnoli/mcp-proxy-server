@@ -3,7 +3,8 @@
 # Copyright (C) 2026 Giovanni Campagnoli
 """Tiny stdio MCP server used by the end-to-end test.
 
-Tools: echo, add, grow (adds a tool and sends tools/list_changed), crash.
+Tools: echo, add, grow (adds a tool and sends tools/list_changed), crash,
+write, cat, slow (sleeps, then names the process and the node it runs on).
 Resource: mock://hello. Prompt: greet.
 """
 import json
@@ -30,6 +31,8 @@ def tools():
          "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}, "hex": {"type": "string"}}}},
         {"name": "cat", "description": "Return the contents of a file (hex)",
          "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}}}},
+        {"name": "slow", "description": "Sleep, then return name:pid:node",
+         "inputSchema": {"type": "object", "properties": {"ms": {"type": "integer"}}}},
     ]
     return base + [{"name": t, "description": "dynamic tool", "inputSchema": {"type": "object"}} for t in extra_tools]
 
@@ -73,6 +76,11 @@ def handle(msg):
         elif name == "cat":
             with open(args["path"], "rb") as f:
                 result = text(f.read().hex())
+        elif name == "slow":
+            import os
+            import time
+            time.sleep(args.get("ms", 100) / 1000)
+            result = text(f"{NAME}:{os.getpid()}:{os.environ.get('MOCK_NODE', 'server')}")
         elif name == "crash":
             sys.exit(3)
         elif name in extra_tools:

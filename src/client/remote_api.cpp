@@ -6,9 +6,19 @@
 
 #include <httplib.h>
 
+#include <memory>
+#include <mutex>
 #include <stdexcept>
+#include <vector>
 
 namespace mcpp {
+
+// Connections are kept open and reused: a new one costs a TLS handshake
+// (and, on Windows, up to 2 s when "localhost" is tried over IPv6 first).
+struct RemoteApi::Pool {
+    std::mutex mu;
+    std::vector<std::unique_ptr<httplib::Client>> idle;
+};
 
 namespace {
 
@@ -23,13 +33,13 @@ json parse_response(const httplib::Result& res, const std::string& what) {
         }
         throw std::runtime_error(what + ": " + err);
     }
-    if (res->status == 401) throw std::runtime_error(what + ": unauthorized (check the token)");
+    if (res->status == 401) throw HttpError(401, what + ": unauthorized (check the token)");
     json body = json::parse(res->body, nullptr, false);
     if (res->status != 200) {
         std::string msg = res->body.substr(0, 300);
         if (!body.is_discarded() && body.contains("error") && body["error"].is_object())
             msg = body["error"].value("message", msg);
-        throw std::runtime_error(what + ": HTTP " + std::to_string(res->status) + ": " + msg);
+        throw HttpError(res->status, what + ": HTTP " + std::to_string(res->status) + ": " + msg);
     }
     if (body.is_discarded()) throw std::runtime_error(what + ": invalid JSON in the response");
     return body;
@@ -45,7 +55,47 @@ RemoteApi::RemoteApi(const std::string& url, std::string token, std::string ca_c
 #endif
     origin_ = u.origin;
     base_path_ = u.path == "/" ? "" : u.path;
+    pool_ = std::make_shared<Pool>();
 }
+
+namespace {
+
+// Borrows an idle connection of the pool, or opens a new one; gives it back
+// at the end unless the request failed.
+class Borrowed {
+public:
+    Borrowed(const std::shared_ptr<void>& pool_keepalive, std::mutex& mu,
+             std::vector<std::unique_ptr<httplib::Client>>& idle, const std::string& origin)
+        : keep_(pool_keepalive), mu_(mu), idle_(idle) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!idle_.empty()) {
+                cli_ = std::move(idle_.back());
+                idle_.pop_back();
+            }
+        }
+        if (!cli_) {
+            cli_ = std::make_unique<httplib::Client>(origin);
+            cli_->set_keep_alive(true);
+        }
+    }
+    ~Borrowed() {
+        if (!ok_ || !cli_) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (idle_.size() < 8) idle_.push_back(std::move(cli_));
+    }
+    httplib::Client* get() { return cli_.get(); }
+    void succeeded() { ok_ = true; }
+
+private:
+    std::shared_ptr<void> keep_;
+    std::mutex& mu_;
+    std::vector<std::unique_ptr<httplib::Client>>& idle_;
+    std::unique_ptr<httplib::Client> cli_;
+    bool ok_ = false;
+};
+
+}  // namespace
 
 void RemoteApi::configure(void* client, int read_timeout_sec) const {
     auto* cli = static_cast<httplib::Client*>(client);
@@ -59,20 +109,23 @@ void RemoteApi::configure(void* client, int read_timeout_sec) const {
 }
 
 json RemoteApi::get(const std::string& path, int timeout_sec) const {
-    auto cli = std::make_unique<httplib::Client>(origin_);
+    Borrowed cli(pool_, pool_->mu, pool_->idle, origin_);
     configure(cli.get(), timeout_sec);
     httplib::Headers h;
     if (!token_.empty()) h.emplace("Authorization", "Bearer " + token_);
-    return parse_response(cli->Get(join_path(base_path_, path), h), "GET " + path);
+    auto res = cli.get()->Get(join_path(base_path_, path), h);
+    if (res) cli.succeeded();
+    return parse_response(res, "GET " + path);
 }
 
 json RemoteApi::post(const std::string& path, const json& body, int timeout_sec) const {
-    auto cli = std::make_unique<httplib::Client>(origin_);
+    Borrowed cli(pool_, pool_->mu, pool_->idle, origin_);
     configure(cli.get(), timeout_sec);
     httplib::Headers h;
     if (!token_.empty()) h.emplace("Authorization", "Bearer " + token_);
-    return parse_response(cli->Post(join_path(base_path_, path), h, dump_safe(body), "application/json"),
-                          "POST " + path);
+    auto res = cli.get()->Post(join_path(base_path_, path), h, dump_safe(body), "application/json");
+    if (res) cli.succeeded();
+    return parse_response(res, "POST " + path);
 }
 
 json RemoteApi::catalog(int timeout_sec) const { return get("/v1/catalog", timeout_sec); }

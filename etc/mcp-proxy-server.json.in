@@ -13,9 +13,20 @@
   "public_key_file": "server.crt",
   "secret_key_file": "server.key",
 
-  // Maximum number of requests served in parallel (worker threads, 4-4096).
-  // Every connected mcp-proxy-client keeps one of them busy with its update poll.
+  // Maximum number of requests served in parallel (threads, 4-4096). Every
+  // connected mcp-proxy-client and worker node keeps one busy with its long
+  // poll, and every running or queued call takes one.
   "max_workers": 32,
+
+  // Clients (names given to mcp-proxy-keygen) that may join as worker nodes
+  // with "mcp-proxy-client --worker": they run the services whose "pool" has
+  // "workers": true and take part of their calls. They receive those service
+  // definitions, environment included: list only trusted machines.
+  "workers": { "allowed_clients": [] },
+
+  // Benchmark of this machine at startup, in ms (0 = skip): compared with the
+  // workers' to send every call to the fastest free process.
+  "benchmark_ms": 1500,
 
   // Enabled services: links made by "mcp-proxy-services enable NAME" from
   // mcp-available.d/NAME.json; each file uses the Claude "mcpServers" format.

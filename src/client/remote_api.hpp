@@ -5,10 +5,18 @@
 
 #include "common/jsonrpc.hpp"
 
+#include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 
 namespace mcpp {
+
+// An HTTP answer other than 200 (the message is the server's, when it sent one).
+struct HttpError : std::runtime_error {
+    HttpError(int status, const std::string& message) : std::runtime_error(message), status(status) {}
+    int status;
+};
 
 class RemoteApi {
 public:
@@ -39,12 +47,19 @@ public:
     // {root, path, entries: [{path, type, size?, modified}], truncated}.
     json files(const std::string& remote_path, bool recursive) const;
 
+    // This machine and the worker nodes: {server, workers, ...}.
+    json nodes() const { return get("/v1/nodes", 15); }
+
     const std::string& url() const { return url_; }
 
-private:
+    // Raw API access (paths relative to the server URL). Throw HttpError for
+    // HTTP errors, std::runtime_error for transport failures.
     json get(const std::string& path, int timeout_sec) const;
-    void configure(void* client, int read_timeout_sec) const;
     json post(const std::string& path, const json& body, int timeout_sec) const;
+
+private:
+    struct Pool;  // idle keep-alive connections, shared by the copies of this object
+    void configure(void* client, int read_timeout_sec) const;
 
     std::string url_;
     std::string origin_;
@@ -52,6 +67,7 @@ private:
     std::string token_;
     std::string ca_cert_;
     bool insecure_ = false;
+    std::shared_ptr<Pool> pool_;
 };
 
 }  // namespace mcpp
