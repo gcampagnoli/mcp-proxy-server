@@ -297,25 +297,80 @@ void Registry::start() {
     supervisor_ = std::thread([this] { supervisor_loop(); });
 }
 
-void Registry::shutdown() {
+void Registry::begin_shutdown() {
     std::vector<std::shared_ptr<Upstream>> ups;
+    size_t workers = 0;
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (stopping_) return;
         stopping_ = true;
+        workers = workers_.size();
+        for (auto& [_, e] : servers_)
+            for (auto& i : e.locals)
+                if (i.up) ups.push_back(i.up);
+        // Nothing new goes to a worker: what is still queued fails (and is not retried: stopping_).
+        for (auto& [_, w] : workers_) {
+            for (auto& job : w.queue) {
+                JobOutcome o;
+                o.not_started = true;
+                o.value = RpcError(rpc::ServerUnavailable, "the proxy server is shutting down").to_json();
+                job->promise.set_value(std::move(o));
+            }
+            w.queue.clear();
+        }
+        changed_cv_.notify_all();
+        slot_cv_.notify_all();
+        jobs_cv_.notify_all();  // the long polls answer at once, telling the workers to close
+    }
+    sup_cv_.notify_all();
+    log::info("closing: telling ", workers, " worker(s) to close their services, closing ", ups.size(),
+              " local server process(es)");
+    std::lock_guard<std::mutex> lk(stop_mu_);
+    for (auto& up : ups) stoppers_.emplace_back([up] { up->stop(); });
+}
+
+bool Registry::drain(Millis max) {
+    std::unique_lock<std::mutex> lk(mu_);
+    return idle_cv_.wait_for(lk, max, [&] { return calls_in_progress_ == 0; });
+}
+
+void Registry::abandon_workers(const std::string& why) {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<std::string> ids;
+    for (auto& [id, _] : workers_) ids.push_back(id);
+    for (auto& id : ids) drop_worker_locked(id, why);
+}
+
+void Registry::join_stoppers() {
+    std::vector<std::thread> stoppers;
+    {
+        std::lock_guard<std::mutex> lk(stop_mu_);
+        stoppers.swap(stoppers_);
+    }
+    for (auto& t : stoppers)
+        if (t.joinable()) t.join();
+}
+
+bool Registry::stopping() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return stopping_;
+}
+
+void Registry::shutdown() {
+    begin_shutdown();
+    std::vector<std::shared_ptr<Upstream>> ups;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (shut_down_) return;
+        shut_down_ = true;
         for (auto& [_, e] : servers_) {
             for (auto& i : e.locals)
                 if (i.up) ups.push_back(std::move(i.up));
         }
-        std::vector<std::string> ids;
-        for (auto& [id, _] : workers_) ids.push_back(id);
-        for (auto& id : ids) drop_worker_locked(id, "the proxy server is shutting down");
-        changed_cv_.notify_all();
-        slot_cv_.notify_all();
-        jobs_cv_.notify_all();
     }
-    sup_cv_.notify_all();
+    abandon_workers("the proxy server is shutting down");
     if (supervisor_.joinable()) supervisor_.join();
+    join_stoppers();
     for (auto& up : ups) up->stop();
     pool_.stop();
 }
@@ -664,6 +719,7 @@ json Registry::call(const std::string& server, const std::string& method, const 
         ~Count() {
             std::lock_guard<std::mutex> lk(r->mu_);
             --r->calls_in_progress_;
+            r->idle_cv_.notify_all();
         }
     } count{this};
     auto deadline = Clock::now() + t;
@@ -844,7 +900,8 @@ json Registry::worker_poll(const std::string& client, const json& body, Millis w
     --w2.polling;
     w2.last_seen = Clock::now();
     json jobs = json::array();
-    while (!w2.queue.empty()) {
+    const bool closing = stopping_;
+    while (!closing && !w2.queue.empty()) {
         auto job = std::move(w2.queue.front());
         w2.queue.pop_front();
         jobs.push_back({{"job", job->id},
@@ -854,7 +911,12 @@ json Registry::worker_poll(const std::string& client, const json& body, Millis w
                         {"timeoutMs", job->timeout_ms}});
         w2.running[job->id] = std::move(job);
     }
-    return {{"jobs", jobs}, {"servicesSig", worker_specs_sig_}};
+    json answer = {{"jobs", jobs}, {"servicesSig", worker_specs_sig_}};
+    if (closing) {  // the worker closes its services in order, then waits for the server to come back
+        answer["shutdown"] = true;
+        answer["reason"] = "the proxy server is shutting down";
+    }
+    return answer;
 }
 
 void Registry::worker_result(const std::string& client, const json& body) {

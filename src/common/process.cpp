@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <mutex>
 #include <stdexcept>
 
@@ -266,6 +267,18 @@ long Process::read_some(char* buf, size_t n) {
 
 void Process::close_stdin() { close_h(impl_->in_w); }
 
+bool Process::wait_exit(const std::atomic<int>& grace_ms) {
+    if (!impl_->process) return true;
+    const auto start = std::chrono::steady_clock::now();
+    for (;;) {
+        if (WaitForSingleObject(impl_->process, 20) == WAIT_OBJECT_0) {
+            terminate();  // what it left behind in its job, and the handles
+            return true;
+        }
+        if (std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(grace_ms.load())) return false;
+    }
+}
+
 void Process::terminate() {
     if (impl_->job) {
         TerminateJobObject(impl_->job, 1);
@@ -382,6 +395,25 @@ long Process::read_some(char* buf, size_t n) {
 void Process::close_stdin() {
     if (impl_->in_w >= 0) ::close(impl_->in_w);
     impl_->in_w = -1;
+}
+
+bool Process::wait_exit(const std::atomic<int>& grace_ms) {
+    pid_t pid = impl_->pid;
+    if (pid <= 0) return true;
+    const auto start = std::chrono::steady_clock::now();
+    for (;;) {
+        pid_t r = waitpid(pid, nullptr, WNOHANG);
+        if (r == pid || (r < 0 && errno == ECHILD)) {
+            impl_->pid = -1;
+            if (::kill(-pid, SIGTERM) == 0) {  // it left processes behind in its group: same ending as terminate()
+                for (int i = 0; i < 30 && ::kill(-pid, 0) == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                ::kill(-pid, SIGKILL);
+            }
+            return true;
+        }
+        if (std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(grace_ms.load())) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
 }
 
 void Process::terminate() {

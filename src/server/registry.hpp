@@ -93,6 +93,18 @@ public:
 
     void start();
     void shutdown();
+    // The first half of shutdown(), safe to call from another thread while the HTTP server still
+    // answers: refuses new calls, wakes every long poll (the workers are told to close their
+    // services), fails the calls not yet handed to a worker, and closes the local server
+    // processes in the background.
+    void begin_shutdown();
+    // Waits until no call is in progress, at most `max`. True if none is left.
+    bool drain(Millis max);
+    // Drops the workers: the calls still running on them fail.
+    void abandon_workers(const std::string& why);
+    // Waits for the background closing of the local server processes.
+    void join_stoppers();
+    bool stopping() const;
 
     // Re-reads the configuration file. Servers whose spec changed are
     // restarted; the others re-fetch their lists. With restart=true the
@@ -228,11 +240,13 @@ private:
     std::condition_variable changed_cv_;
     std::condition_variable slot_cv_;  // a slot was freed or appeared
     std::condition_variable jobs_cv_;  // a job was queued for a worker
+    std::condition_variable idle_cv_;  // a call ended
     ServerConfig config_;
     std::map<std::string, Entry> servers_;
     uint64_t version_ = 1;
     uint64_t next_gen_ = 1;
     bool stopping_ = false;
+    bool shut_down_ = false;
 
     Benchmark local_bench_;
     bool local_bench_done_ = false;
@@ -248,6 +262,8 @@ private:
     std::mutex sup_mu_;
     std::condition_variable sup_cv_;
     std::thread supervisor_;
+    std::mutex stop_mu_;
+    std::vector<std::thread> stoppers_;  // closing the local server processes
     WorkerPool pool_{8};
 };
 

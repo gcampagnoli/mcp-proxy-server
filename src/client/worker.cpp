@@ -66,6 +66,13 @@ int WorkerNode::run(const std::atomic<bool>& stop) {
                 if (r.contains("jobs") && r["jobs"].is_array()) {
                     for (const auto& job : r["jobs"]) std::thread([this, job] { run_job(job); }).detach();
                 }
+                if (r.value("shutdown", false)) {
+                    on_server_closing(r.value("reason", std::string("the server is shutting down")));
+                    registered = false;
+                    std::this_thread::sleep_for(std::chrono::seconds(backoff));
+                    backoff = std::min(backoff * 2, 30);
+                    continue;
+                }
                 std::string sig = r.value("servicesSig", std::string());
                 bool changed;
                 {
@@ -79,6 +86,13 @@ int WorkerNode::run(const std::atomic<bool>& stop) {
                 backoff = 1;
             } catch (const HttpError& e) {
                 if (stopping_) break;
+                if (e.status == 503) {  // closing, or not up yet
+                    log::info("the server is not taking workers (", e.what(), "): retry in ", backoff, "s");
+                    registered = false;
+                    std::this_thread::sleep_for(std::chrono::seconds(backoff));
+                    backoff = std::min(backoff * 2, 30);
+                    continue;
+                }
                 if (e.status == 404) {
                     log::warn("the server no longer knows this worker (restarted?): registering again");
                     registered = false;
@@ -494,7 +508,20 @@ void WorkerNode::stop_all() {
                 if (in.up) ups.push_back(std::move(in.up));
         cv_.notify_all();
     }
-    for (auto& up : ups) up->stop();
+    std::vector<std::thread> stoppers;  // in parallel: each one waits for its process to end
+    for (auto& up : ups) stoppers.emplace_back([up] { up->stop(); });
+    for (auto& t : stoppers) t.join();
+}
+
+void WorkerNode::on_server_closing(const std::string& reason) {
+    bool any;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        any = !services_.empty();
+    }
+    if (any) log::info("the server is closing (", reason, "): closing the services in order");
+    else log::info("the server is closing (", reason, "): waiting for it to come back");
+    apply_services(json::object());
 }
 
 }  // namespace mcpp

@@ -274,7 +274,8 @@ servizio processi pronti, slot, chiamate in corso e in coda.
 
 Un servizio con `instances: 0` esiste solo finché è collegato almeno un worker
 che lo esegue (l'elenco dei suoi tool arriva dal worker). Se un worker si
-ferma (`SIGINT`/`SIGTERM`, Ctrl+C/Ctrl+Break) si cancella dal server; se sparisce
+ferma (`SIGINT`/`SIGTERM`, Ctrl+C/Ctrl+Break) si cancella dal server; se è il server a
+chiudersi, avvisa i worker, che chiudono in ordine i loro servizi e aspettano che torni; se sparisce
 senza farlo viene rimosso dopo 15 s senza contatti. Le chiamate che non gli
 erano ancora state consegnate passano a un'altra macchina; quelle in corso
 falliscono con un errore. Se il server si riavvia, il worker si registra di
@@ -371,7 +372,16 @@ mcp-proxy-server --config altro.json --log-level debug
 Opzioni: `--config`, `--host`, `--port`, `--token` (o `MCP_PROXY_TOKEN`),
 `--gen-client-key NOME`, `--days N`, `--check-config`,
 `--reload-services [--service NOME] [--no-restart]`,
-`--log-level debug|info|warn|error`.
+`--log-level debug|info|warn|error`, `--shutdown-grace SEC`.
+
+**Chiusura.** `SIGINT`/`SIGTERM` (Ctrl+C, `kill PID`), Ctrl+Break e `SIGHUP` (sessione ssh
+chiusa; ignorato se il server è partito con `nohup`) chiudono il server in ordine: smette di
+dare lavoro ai worker e li avvisa (ognuno chiude in ordine i suoi servizi e resta in attesa del
+server), chiude i processi MCP locali (prima chiude il loro stdin e li lascia terminare da soli,
+poi `SIGTERM`, poi `SIGKILL`), fa finire le chiamate in corso (falliscono con un errore) ed esce.
+Se non basta entro `--shutdown-grace` secondi (default 10), o a un secondo segnale, termina i
+processi MCP ed esce subito con codice 130. Ogni MCP gira in un gruppo di processi suo: il Ctrl+C
+del terminale non lo raggiunge, quindi solo il proxy può chiuderlo.
 
 Su Windows i comandi che non terminano in `.exe` (es. `npx`, `uvx`, `python`)
 vengono lanciati tramite `cmd.exe /c`; ogni MCP gira in un job object, quindi

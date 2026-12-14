@@ -7,11 +7,17 @@
 
 #include "common/jsonrpc.hpp"
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <string>
 
 namespace mcpp {
+
+// How long stop() leaves a stdio server to end by itself once its input is closed (an orderly
+// close: it finishes or cancels its work and exits) before it is terminated. Milliseconds; 0
+// terminates at once.
+std::atomic<int>& stop_grace_ms();
 
 class Upstream {
 public:

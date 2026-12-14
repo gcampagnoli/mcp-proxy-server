@@ -77,6 +77,9 @@ private:
     void post_result(const json& body);
     void maintenance_loop();
     void stop_all();
+    // The server said it is closing: the services end in order (their calls fail), then the
+    // worker waits for the server to come back and registers again.
+    void on_server_closing(const std::string& reason);
 
     RemoteApi api_;
     WorkerOptions opt_;

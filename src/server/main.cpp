@@ -18,6 +18,7 @@
 #include "common/files.hpp"
 #include "common/jsonrpc.hpp"
 #include "common/log.hpp"
+#include "common/upstream.hpp"
 #include "server/file_store.hpp"
 #include "server/registry.hpp"
 
@@ -31,6 +32,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <csignal>
 #include <filesystem>
 #include <functional>
@@ -47,10 +49,13 @@ using namespace mcpp;
 
 namespace {
 
-httplib::Server* g_server = nullptr;
+// The handler only counts: closing is done by a thread (see main), because stopping the HTTP
+// server from a handler is not safe, and the server cannot return while requests are waiting.
+std::atomic<int> g_signals{0};
 
-void on_signal(int) {
-    if (g_server) g_server->stop();
+void on_signal(int sig) {
+    std::signal(sig, on_signal);  // Windows resets it after each delivery
+    ++g_signals;
 }
 
 #ifndef MCP_PROXY_DEFAULT_CONFIG
@@ -77,6 +82,9 @@ void usage() {
                  "  --benchmark           measure CPU and memory of this machine, print the result and exit\n"
                  "  --bench-ms N          duration of --benchmark (default: 3000)\n"
                  "  --log-level LEVEL     debug | info | warn | error (default: info)\n"
+                 "  --shutdown-grace SEC  on SIGINT/SIGTERM/Ctrl+C: seconds to let the calls end and the workers and\n"
+                 "                        MCP servers close in order before leaving anyway (default: 10);\n"
+                 "                        a second signal leaves at once\n"
                  "  --version, --help\n";
 }
 
@@ -252,6 +260,7 @@ int main(int argc, char** argv) {
     bool check_only = false, reload_services = false, restart = true, benchmark = false;
     int bench_ms = 3000;
     std::string reload_service;
+    double shutdown_grace = 10;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -273,6 +282,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-restart") restart = false;
         else if (a == "--benchmark") benchmark = true;
         else if (a == "--bench-ms") bench_ms = std::atoi(next().c_str());
+        else if (a == "--shutdown-grace") shutdown_grace = std::atof(next().c_str());
         else if (a == "--log-level") {
             log::Level l;
             if (!log::parse_level(next(), l)) {
@@ -466,6 +476,10 @@ int main(int argc, char** argv) {
             return;
         }
         timeout = std::max(0, std::min(timeout, 60));
+        if (registry.stopping()) {  // no point in answering "unchanged" in a loop
+            send_error(res, 503, rpc::ServerUnavailable, "the proxy server is shutting down");
+            return;
+        }
         uint64_t v = registry.wait_for_change(since, std::chrono::seconds(timeout));
         send_json(res, {{"version", v}});
     });
@@ -835,16 +849,55 @@ int main(int argc, char** argv) {
         }
     });
 
-    g_server = svr.get();
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
+#ifdef SIGBREAK
+    std::signal(SIGBREAK, on_signal);  // Ctrl+Break on Windows
+#endif
+#ifdef SIGHUP
+    // The ssh session ended: close in order, unless the server was started with nohup.
+    if (std::signal(SIGHUP, SIG_IGN) != SIG_IGN) std::signal(SIGHUP, on_signal);
+#endif
+
+    // Closing, in this order: tell the workers and close the local MCP servers (the calls waiting for
+    // them fail), let the calls end, drop the workers still holding one, stop accepting, leave. Every
+    // MCP server runs in a process group of its own, so the terminal's Ctrl+C never reaches it: only
+    // this server can close it. It leaves anyway after the grace period, or at a second signal.
+    std::atomic<bool> done{false};
+    const auto grace = std::chrono::milliseconds(static_cast<long long>(std::max(0.5, shutdown_grace) * 1000));
+    std::thread closer([&] {
+        using Clock = std::chrono::steady_clock;
+        const auto tick = std::chrono::milliseconds(50);
+        while (!done && g_signals == 0) std::this_thread::sleep_for(tick);
+        if (done) return;
+        const auto t0 = Clock::now();
+        log::info("signal received: closing (a second signal, or ", std::chrono::duration_cast<std::chrono::seconds>(grace).count(),
+                  " s, makes it leave at once)");
+        registry.begin_shutdown();
+        while (!done && !registry.drain(tick) && g_signals < 2 && Clock::now() - t0 < grace * 6 / 10) {
+        }
+        registry.abandon_workers("the proxy server is shutting down");
+        while (!done) {
+            svr->stop();  // repeated: harmless, and covers a signal that came before listen() started
+            if (g_signals >= 2 || Clock::now() - t0 >= grace) {
+                log::warn("closing takes too long: ending the MCP servers and leaving");
+                stop_grace_ms() = 0;
+                registry.join_stoppers();
+                std::fflush(stdout);
+                std::fflush(stderr);
+                std::_Exit(130);
+            }
+            std::this_thread::sleep_for(tick);
+        }
+    });
 
     log::info("mcp-proxy-server ", MCP_PROXY_VERSION, " listening on ", cfg.public_key_file.empty() ? "http" : "https", "://",
               cfg.host, ":", cfg.port, " (config ", config_path, ")");
     bool ok = svr->listen(cfg.host, cfg.port);
     if (!ok) log::error("cannot listen on ", cfg.host, ":", cfg.port);
-    g_server = nullptr;
     log::info("shutting down");
     registry.shutdown();
+    done = true;
+    closer.join();
     return ok ? 0 : 1;
 }

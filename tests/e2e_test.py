@@ -331,8 +331,10 @@ def main():
 
     server_log = open(os.path.join(tmp, "server.log"), "w")
     client_log = open(os.path.join(tmp, "client.log"), "w")
+    # Own process group: on Windows, Ctrl+Break can then be sent to the server alone.
+    newgrp = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
     server = subprocess.Popen([a.server, "--config", cfg_path, "--log-level", "debug"], stderr=server_log,
-                              stdout=server_log)
+                              stdout=server_log, creationflags=newgrp)
     client = None
     ok = False
     try:
@@ -679,6 +681,63 @@ def main():
         assert http_status(base + "/v1/catalog", key) == 200
         print("ok  revoked client refused, others still accepted")
 
+        # Closing in order: a signal to the server while a worker is connected and calls are in flight.
+        # The worker is told and closes its services, the calls end with an error, the server leaves in
+        # time, and the worker stays up waiting for it.
+        enable("gamma")
+        client.wait_tools(lambda n: "gamma__slow" in n, timeout=30)
+        w2files = os.path.join(tmp, "w2files")
+        w2argv = ["w2" if x == "w1" else (w2files if x == w1files else x) for x in wargv]
+        worker2_log = open(os.path.join(tmp, "worker2.log"), "w")
+        worker2 = subprocess.Popen(w2argv, stdin=subprocess.DEVNULL, stdout=worker2_log, stderr=worker2_log,
+                                   env=dict(os.environ, MOCK_NODE="worker"), creationflags=newgrp)
+        try:
+            def w2_gamma():
+                return any(w["name"] == "w2" and w["services"].get("gamma", {}).get("capacity") == 2
+                           for w in http_get(base + "/v1/nodes", key)["workers"])
+
+            wait_for(w2_gamma, 40, "worker w2 running gamma")
+            import concurrent.futures
+
+            def long_call(_):
+                t = time.time()
+                try:
+                    r = http_post(base + "/v1/call", key, {"server": "gamma", "method": "tools/call",
+                                                           "params": {"name": "slow", "arguments": {"ms": 60000}}},
+                                  timeout=40)
+                    return "answer", r, time.time() - t
+                except Exception as e:  # the connection may be cut once the server has left
+                    return "exception", repr(e), time.time() - t
+
+            ex = concurrent.futures.ThreadPoolExecutor(4)
+            futs = [ex.submit(long_call, i) for i in range(4)]
+            time.sleep(1.5)  # the calls are running, on this machine and on the worker
+            t0 = time.time()
+            server.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
+            rc = server.wait(timeout=25)
+            took = time.time() - t0
+            assert rc == 0, f"exit code {rc}"
+            assert took < 9, f"the server took {took:.1f} s to close"
+            for kind, r, dt in (f.result(timeout=25) for f in futs):
+                assert dt < 15, (kind, r, dt)
+                if kind == "answer":
+                    assert "error" in r or r.get("result", {}).get("isError"), r
+            assert worker2.poll() is None, "the worker must stay up, waiting for the server"
+            wait_for(lambda: "closing the services in order" in open(worker2_log.name).read(), 10,
+                     "the worker's notice")
+            print(f"ok  signal: server closed in {took:.1f} s, workers told, calls in flight ended")
+        finally:
+            if worker2.poll() is None:
+                if os.name == "nt":
+                    worker2.send_signal(signal.CTRL_BREAK_EVENT)
+                else:
+                    worker2.terminate()
+            try:
+                worker2.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                worker2.kill()
+            worker2_log.close()
+
         ok = True
         print("ALL TESTS PASSED")
     finally:
@@ -697,7 +756,7 @@ def main():
         server_log.close()
         client_log.close()
         if not ok:
-            for name in ("server.log", "client.log", "worker.log"):
+            for name in ("server.log", "client.log", "worker.log", "worker2.log"):
                 if not os.path.exists(os.path.join(tmp, name)):
                     continue
                 print(f"----- {name}")

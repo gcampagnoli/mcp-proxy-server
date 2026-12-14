@@ -118,6 +118,11 @@ PoolSpec parse_pool(const json& spec) {
 
 // ----------------------------------------------------------------- stdio ---
 
+std::atomic<int>& stop_grace_ms() {
+    static std::atomic<int> grace{1500};
+    return grace;
+}
+
 namespace {
 
 class StdioUpstream : public Upstream {
@@ -141,7 +146,8 @@ public:
             std::lock_guard<std::mutex> lk(write_mu_);
             proc_.close_stdin();
         }
-        proc_.terminate();
+        // Orderly first: a server that sees its input closed ends its own work and exits.
+        if (!proc_.wait_exit(stop_grace_ms())) proc_.terminate();
         if (reader_.joinable()) {
             if (reader_.get_id() == std::this_thread::get_id()) reader_.detach();
             else reader_.join();
