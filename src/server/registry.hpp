@@ -48,6 +48,8 @@ struct ServerConfig {
     std::string upload_dir;        // files uploaded by clients, in <upload_dir>/<client>/; empty = off
     int max_upload_mb = 100;       // largest accepted upload
     int max_download_mb = 100;     // largest file served by /v1/download
+    int lock_wait_ms = 30000;      // how long an open waits for another holder's .lock
+    int lock_stale_sec = 600;      // older .lock files are left over by crashes
     int refresh_interval_sec = 0;  // 0 = only refresh on list_changed / reload
     int request_timeout_ms = 120000;
     int connect_timeout_ms = 30000;
@@ -118,6 +120,10 @@ public:
     json worker_poll(const std::string& client, const json& body, Millis wait);
     void worker_result(const std::string& client, const json& body);
     void worker_unregister(const std::string& client, const json& body);
+
+    // The shared file folder, if any ({root, rootId}), sent to the workers
+    // when they register.
+    std::function<json()> files_info;
 
 private:
     using Clock = std::chrono::steady_clock;

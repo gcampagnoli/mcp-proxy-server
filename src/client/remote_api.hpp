@@ -9,6 +9,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace mcpp {
 
@@ -31,19 +32,28 @@ public:
     // Throws RpcError for errors reported by the remote MCP server.
     json call(const std::string& server, const std::string& method, const json& params, int timeout_ms) const;
     json reload(const std::optional<std::string>& server, bool restart) const;
-    // Stores `data` on the server as <upload_dir>/<client>/<remote_path>;
-    // returns {path, relativePath, client, size, sha256}.
-    json upload(const std::string& remote_path, const std::string& data, bool overwrite) const;
+    // Stores `data` in the server's shared folder as <upload_dir>/<remote_path>;
+    // returns {path, relativePath, root, client, size, sha256}. With if_match
+    // the file is replaced only if it still has that hash ("none": only if
+    // it does not exist).
+    json upload(const std::string& remote_path, const std::string& data, bool overwrite,
+                const std::optional<std::string>& if_match = std::nullopt) const;
+    // Removes a file of the shared folder (only if it still has hash if_match).
+    void delete_file(const std::string& remote_path, const std::optional<std::string>& if_match) const;
+    // Current state of some paths of the shared folder (folders expanded):
+    // {root, rootId, files: [{path, size, sha256, locked?}], directories, missing}.
+    json describe(const std::vector<std::string>& paths) const;
 
     struct Download {
         std::string data;
         std::string server_path;
+        std::string relative_path;
         std::string sha256;  // as announced by the server
     };
-    // Fetches a file of the client's directory on the server (relative path
-    // or absolute path inside it).
+    // Fetches a file of the shared folder (relative path or absolute path
+    // inside it).
     Download download(const std::string& remote_path) const;
-    // Lists the client's directory on the server (or a subdirectory of it):
+    // Lists the shared folder on the server (or a subdirectory of it):
     // {root, path, entries: [{path, type, size?, modified}], truncated}.
     json files(const std::string& remote_path, bool recursive) const;
 

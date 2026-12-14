@@ -52,25 +52,25 @@ Il client esporta inoltre due tool propri:
 - **`proxy__status`** – elenca i server remoti con stato, trasporto e numero di
   tool/resource/prompt.
 - **`proxy__upload`** `{local_path, remote_path?, overwrite?}` – carica un file
-  da questo computer al server (in `upload_dir/<nome client>/remote_path`) e
-  restituisce il percorso assoluto sul server, da passare ai tool degli MCP
-  remoti (che non vedono i file locali del client).
+  da questo computer nella cartella condivisa del server (`upload_dir/remote_path`,
+  la stessa per tutti i client) e restituisce il percorso assoluto sul server, da
+  passare ai tool degli MCP remoti (che non vedono i file locali del client).
   `upload_dir` è per default `/srv/mcp/files`, la cartella permessa al servizio
   `filesystem` fornito: i suoi tool leggono e scrivono i file caricati e possono
-  creare sottocartelle in quella del client. Gli altri MCP che devono usare i
-  file caricati vanno configurati con la stessa cartella (vedono quelle di tutti
-  i client).
+  creare sottocartelle. Gli altri MCP che devono usare i file caricati vanno
+  configurati con la stessa cartella. Vedi [File condivisi, lock e
+  replica](#file-condivisi-lock-e-replica).
 - **`proxy__download`** `{remote_path, local_path, overwrite?}` – scarica sul
-  computer locale un file della cartella del client sul server
-  (`upload_dir/<nome client>/`, restituita da `proxy__upload` come `clientDir`):
-  per recuperare l'output di un tool remoto, fargli scrivere il file in quella
-  cartella. `remote_path` è relativo alla cartella o un percorso assoluto al suo
+  computer locale un file della cartella condivisa del server (`upload_dir`,
+  restituita da `proxy__upload` come `root`): per recuperare l'output di un tool
+  remoto, fargli scrivere il file in quella cartella. `remote_path` è relativo alla cartella o un percorso assoluto al suo
   interno; `local_path` è un file o una cartella esistente. Il contenuto è
   verificato con sha256.
 - **`proxy__files`** `{remote_path?, recursive?}` – elenca i file della cartella
-  del client sul server (o di una sua sottocartella): percorso relativo, tipo,
-  dimensione e data di modifica (UTC). Ricorsivo per default; i link che
-  portano fuori dalla cartella non vengono mostrati.
+  condivisa del server (o di una sua sottocartella): percorso relativo, tipo,
+  dimensione, data di modifica (UTC) e `[locked]` per i file aperti in quel
+  momento. Ricorsivo per default; i link che portano fuori dalla cartella e i
+  file interni (`.lock`, temporanei) non vengono mostrati.
 - **`proxy__nodes`** – elenca le macchine che eseguono gli MCP: il server e i
   nodi worker collegati, con il benchmark di ciascuno (CPU, RAM libera/totale,
   velocità di CPU e memoria, punteggio rispetto al server = 100), le chiamate in
@@ -140,7 +140,9 @@ I percorsi relativi sono risolti rispetto alla cartella del file.
 | `revoked_clients`       | `[]`          | nomi dei client le cui chiavi vengono rifiutate |
 | `workers.allowed_clients` | `[]`        | client che possono collegarsi come nodi worker (`"*"` = tutti); vuoto = worker disattivati |
 | `benchmark_ms`          | `1500`        | durata del benchmark della macchina all'avvio (0 = nessun benchmark) |
-| `upload_dir`            | –             | cartella dei file caricati con `proxy__upload`, una sottocartella per client (installata: `/srv/mcp/files`, la cartella del servizio `filesystem`); assente = upload rifiutati |
+| `upload_dir`            | –             | cartella condivisa dei file (`proxy__upload`/`download`/`files`, replica sui worker), la stessa per tutti i client (installata: `/srv/mcp/files`, la cartella del servizio `filesystem`); assente = trasferimento file disattivato |
+| `lock_wait_ms`          | `30000`       | quanto un'apertura attende il `.lock` di un altro prima di rinunciare (errore 423) |
+| `lock_stale_sec`        | `600`         | un `.lock` più vecchio è considerato lasciato da un crash e rimosso |
 | `max_upload_mb`         | `100`         | dimensione massima di un file caricato |
 | `max_download_mb`       | `100`         | dimensione massima di un file scaricato |
 | `client_keys`           | `true`        | accetta le chiavi create da `mcp-proxy-keygen` |
@@ -290,6 +292,42 @@ nuovo da solo; se cambiano i servizi per i worker, li riavvia.
 > oltre il limite: con molti client, worker o chiamate parallele aumentare
 > `max_workers`.
 
+### File condivisi, lock e replica
+
+`upload_dir` è un'unica cartella condivisa da tutti i client (non ci sono più
+sottocartelle per client: chi aveva file in `upload_dir/<client>/` li ritrova lì
+come normale sottocartella).
+
+**Lock.** Quando il proxy apre un file (scrittura di un upload, lettura per un
+download, cancellazione, copia della replica) crea accanto `<file>.lock`, in
+modo esclusivo, con chi lo tiene (`owner`, `op`, `host`, `pid`, `since`), e lo
+cancella appena chiude il file. Chi trova il lock attende fino a `lock_wait_ms`
+e poi riceve l'errore 423 *locked*; un lock più vecchio di `lock_stale_sec` è
+residuo di un crash e viene rimosso. I file vengono sempre scritti in un file
+temporaneo e rinominati, quindi nessuno legge mai mezzo file. `.lock`, file
+temporanei e `.mcp-proxy-root` (identificativo della cartella) non sono mai
+elencati né replicati, e non si possono caricare con quei nomi.
+
+**Replica su richiesta.** I nodi worker eseguono i tool sulla propria macchina:
+quando una chiamata nomina nei suoi argomenti un percorso della cartella
+condivisa (`/srv/mcp/files/boards/x.dsn`, anche dentro stringhe come
+`--in=/srv/mcp/files/x.dsn`), il worker chiede al server lo stato di quei file
+(o di quelle cartelle, con le sottocartelle) e scarica solo quelli mancanti o
+cambiati (confronto sha256), cancellando le copie di file che il server non ha
+più. Dopo la chiamata rimanda al server ciò che il tool ha creato, modificato o
+cancellato nei percorsi nominati e nelle cartelle che contengono i file
+nominati (così un `x.ses` scritto accanto a `x.dsn` torna indietro), prima che
+la risposta arrivi al client. Ogni scrittura sul server è condizionata allo
+sha256 da cui il worker è partito: un file cambiato nel frattempo da altri non
+viene sovrascritto (il worker lo segnala nel log).
+
+La copia sta in `--files-dir DIR` (default: lo stesso percorso del server). Se
+la cartella del worker è diversa, i percorsi negli argomenti vengono riscritti
+verso la copia locale e quelli nel risultato di nuovo verso il server. Se la
+cartella è la stessa del server (stessa macchina o mount condiviso, riconosciuta
+da `.mcp-proxy-root`) non viene copiato niente. `--no-sync` disattiva la
+replica. I client normali usano `proxy__upload` e `proxy__download`.
+
 ### Chiavi
 
 `mcp-proxy-gen-tls` crea `server.crt` (pubblica, autofirmata, valida 10 anni)
@@ -352,9 +390,11 @@ legacy non è supportato.
 | `GET /v1/catalog` | | `{version, servers:[{name, status, error, transport, serverInfo, instructions, tools, resources, resourceTemplates, prompts}]}` |
 | `GET /v1/events` | `?since=N&timeout=S` (max 60) | `{version}` appena la versione è diversa da `N`, o allo scadere |
 | `POST /v1/call` | `{server, method, params, timeout_ms?}` – metodi: `tools/call`, `resources/read`, `prompts/get`, `completion/complete`, `ping` | `{result}` oppure `{error:{code,message,data}}` |
-| `POST /v1/upload` | `?path=REL&overwrite=0\|1`, corpo = contenuto del file | `{path, relativePath, client, size, sha256}`; 400 percorso non valido, 403 upload disattivati, 409 file esistente, 413 troppo grande |
-| `GET /v1/download` | `?path=REL\|ASSOLUTO` (solo dentro `upload_dir/<client>`, anche seguendo i link) | contenuto del file, header `X-Server-Path` e `X-Content-SHA256`; 400/403 percorso non valido o esterno, 404 inesistente, 413 troppo grande |
-| `GET /v1/files` | `?path=SOTTOCARTELLA&recursive=0\|1` | `{root, path, entries: [{path, type, size, modified}], truncated}` (max 5000 voci) |
+| `POST /v1/upload` | `?path=REL&overwrite=0\|1&ifMatch=SHA\|none`, corpo = contenuto del file | `{path, relativePath, root, client, size, sha256}`; 400 percorso non valido, 403 upload disattivati, 409 file esistente o cambiato (`ifMatch`), 413 troppo grande, 423 file in uso (`.lock`) |
+| `GET /v1/download` | `?path=REL\|ASSOLUTO` (solo dentro `upload_dir`, anche seguendo i link) | contenuto del file, header `X-Server-Path` e `X-Content-SHA256`; 400/403 percorso non valido o esterno, 404 inesistente, 413 troppo grande |
+| `GET /v1/files` | `?path=SOTTOCARTELLA&recursive=0\|1` | `{root, path, entries: [{path, type, size, modified, locked?}], truncated}` (max 5000 voci) |
+| `POST /v1/delete` | `{path, ifMatch?}` | `{ok, relativePath}`; 404 inesistente, 409 cambiato, 423 in uso |
+| `POST /v1/files/describe` | `{paths: [REL...]}` (replica dei worker) | `{root, rootId, files: [{path, size, sha256, locked?}], directories, missing, truncated}` |
 | `POST /v1/reload` | `{server?, restart?}` | `{version}` |
 | `GET /v1/nodes` | | `{server: {name, benchmark, score, busy, services}, workers: [{id, name, client, address, benchmark, score, busy, queued, completed, failed, services}], servicesForWorkers}` |
 | `POST /v1/workers/register` | `{name, version, benchmark, id?}` (client in `workers.allowed_clients`, altrimenti 403) | `{id, services, servicesSig, pollTimeoutSec, score, reference}` |
@@ -397,7 +437,8 @@ verifica del certificato), `--separator`, `--local-prefix`, `--no-local-tools`,
 protocollo MCP.
 
 Modalità worker (vedi [Pool di processi e nodi worker](#pool-di-processi-e-nodi-worker)):
-`--worker`, `--name NOME`, `--services A,B`, `--instances N`, `--bench-ms N`.
+`--worker`, `--name NOME`, `--services A,B`, `--instances N`, `--bench-ms N`,
+`--files-dir DIR`, `--no-sync`.
 `--benchmark` misura la macchina, stampa il risultato in JSON ed esce.
 
 Se il server remoto non è raggiungibile il client parte comunque (con i soli
@@ -422,7 +463,11 @@ symlink), `proxy__files` (elenco ricorsivo, sottocartella, percorsi esterni), ri
 pool di processi (chiamate in coda su slot limitati, processi distinti), benchmark
 del server, nodo worker (client non autorizzato rifiutato, registrazione con
 benchmark, chiamate distribuite fra server e worker, servizio eseguito solo dai
-worker, `proxy__nodes`, cancellazione all'arresto del worker).
+worker, `proxy__nodes`, cancellazione all'arresto del worker), cartella condivisa,
+`.lock` (attesa, errore *locked*, lock residuo rimosso, nessun lock lasciato),
+replica su richiesta verso il worker e ritorno dei file scritti dal tool
+(percorsi riscritti, file aggiornato riscaricato, copia rimossa se cancellata
+sul server).
 Con `--scripts-dir` (impostato da `ctest` su Linux) usa anche gli script
 `mcp-proxy-services`, `mcp-proxy-keygen` e `mcp-proxy-gen-tls`.
 
@@ -444,11 +489,13 @@ di quelle che mette a disposizione di altri tramite rete (ad esempio un
 
 ```
 src/common/   JSON-RPC, log, URL, processi figli (Win32 job object / POSIX fork),
-              upstream stdio/HTTP e impostazioni pool, benchmark CPU/RAM
+              upstream stdio/HTTP e impostazioni pool, benchmark CPU/RAM,
+              percorsi della cartella condivisa, .lock, scrittura atomica
 src/server/   registry con pool, nodi worker, versioni e hot-reload, API HTTP, chiavi
 src/common/crypto.*  SHA-256/HMAC e chiavi dei client
 scripts/      mcp-proxy-services, mcp-proxy-keygen, mcp-proxy-gen-tls
 etc/          configurazione installata e servizi d'esempio
-src/client/   client dell'API, server MCP stdio con prefissi e notifiche, nodo worker
+src/client/   client dell'API, server MCP stdio con prefissi e notifiche, nodo worker,
+              replica su richiesta dei file
 tests/        test end-to-end e MCP finti
 ```

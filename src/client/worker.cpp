@@ -141,6 +141,30 @@ bool WorkerNode::register_node() {
                       ? ", score " + std::to_string(r["score"].get<int64_t>()) + " (server = 100)"
                       : std::string());
     }
+    if (opt_.sync && r.contains("files") && r["files"].is_object()) {
+        std::string root = r["files"].value("root", std::string());
+        std::string root_id = r["files"].value("rootId", std::string());
+        bool same;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            same = replica_ && replica_->server_root() == root;
+        }
+        if (!same && !root.empty()) {
+            try {
+                auto replica = std::make_shared<FileReplica>(api_, opt_.name, root, root_id,
+                                                             opt_.files_dir.empty() ? root : opt_.files_dir);
+                if (replica->shared())
+                    log::info("files: ", replica->local_root(), " is the server's own folder, nothing to replicate");
+                else
+                    log::info("files: replica of ", root, " in ", replica->local_root(),
+                              " (files are fetched when a call names them)");
+                std::lock_guard<std::mutex> lk(mu_);
+                replica_ = std::move(replica);
+            } catch (const std::exception& e) {
+                log::error("files: ", e.what(), " - calls will see no shared files (use --files-dir)");
+            }
+        }
+    }
     apply_services(r.contains("services") && r["services"].is_object() ? r["services"] : json::object());
     return true;
 }
@@ -341,7 +365,7 @@ void WorkerNode::run_job(const json& job) {
     json result{{"job", job.value("job", uint64_t{0})}};
     const std::string name = job.value("server", std::string());
     const std::string method = job.value("method", std::string());
-    const json params = job.contains("params") ? job["params"] : json::object();
+    json params = job.contains("params") ? job["params"] : json::object();
     Millis timeout(std::max<int64_t>(1000, job.value("timeoutMs", int64_t{120000})));
     auto deadline = Clock::now() + timeout;
 
@@ -379,13 +403,33 @@ void WorkerNode::run_job(const json& job) {
         post_result(result);
         return;
     }
+    std::shared_ptr<FileReplica> replica;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        replica = replica_;
+    }
+    FileReplica::Session files;
+    bool prepared = false;
     try {
+        if (replica) {
+            files = replica->prepare(params);  // fetches the files the call names
+            prepared = true;
+        }
         Millis left = std::max(Millis(1), std::chrono::duration_cast<Millis>(deadline - Clock::now()));
         result["result"] = up->request(method, params, left);
     } catch (const RpcError& e) {
         result["error"] = e.to_json();
     } catch (const std::exception& e) {
         result["error"] = RpcError(rpc::InternalError, e.what()).to_json();
+    }
+    if (prepared) {
+        // Sends back what the tool wrote before the answer leaves.
+        try {
+            if (result.contains("result")) replica->finish(files, result["result"]);
+            else replica->finish(files, result["error"]);
+        } catch (const std::exception& e) {
+            log::warn("[files] ", e.what());
+        }
     }
     {
         std::lock_guard<std::mutex> lk(mu_);

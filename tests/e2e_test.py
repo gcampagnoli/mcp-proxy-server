@@ -259,7 +259,9 @@ def main():
                 "services_dir": "mcp-enabled.d",
                 "revoked_clients": [],
                 "upload_dir": "uploads",
-                "max_upload_mb": 1}
+                "max_upload_mb": 1,
+                "lock_wait_ms": 500,
+                "lock_stale_sec": 60}
     if tls:
         main_cfg["public_key_file"] = "server.crt"
         SSL_CTX = ssl.create_default_context(cafile=crt)
@@ -388,7 +390,8 @@ def main():
         assert got["messages"][0]["content"]["text"] == "Hello Bob"
         print("ok  resources and prompts")
 
-        # proxy__upload: the file lands in <upload_dir>/<client>/ and remote tools can read it
+        # proxy__upload: the file lands in the shared folder <upload_dir>/ and remote tools can read it
+        uploads = os.path.join(confdir, "uploads")
         payload = bytes(range(256)) * 40
         local = os.path.join(tmp, "board.bin")
         with open(local, "wb") as f:
@@ -397,16 +400,17 @@ def main():
         assert not up.get("isError"), up
         info = up["structuredContent"]
         assert os.path.normcase(os.path.realpath(info["path"])) == os.path.normcase(
-            os.path.realpath(os.path.join(confdir, "uploads", "e2e", "board.bin"))), info
+            os.path.realpath(os.path.join(uploads, "board.bin"))), info
+        assert not os.path.exists(os.path.join(uploads, "board.bin.lock")), "lock left behind"
         assert info["size"] == len(payload) and info["sha256"] == hashlib.sha256(payload).hexdigest(), info
         assert text_of(client.call("alpha__cat", {"path": info["path"]})) == payload.hex()
         up = client.call("proxy__upload", {"local_path": local, "remote_path": "boards/rev2/main.bin"})
         assert not up.get("isError") and up["structuredContent"]["path"].replace("\\", "/").endswith(
-            "e2e/boards/rev2/main.bin"), up
+            "uploads/boards/rev2/main.bin"), up
         up = client.call("proxy__upload", {"local_path": local})
         assert up.get("isError") and "already exists" in text_of(up), up
         assert not client.call("proxy__upload", {"local_path": local, "overwrite": True}).get("isError")
-        for bad in ("../evil.bin", "/etc/passwd", "a/../../b", "C:/x", "a\\b"):
+        for bad in ("../evil.bin", "/etc/passwd", "a/../../b", "C:/x", "a\\b", ".mcp-proxy-root", "x.lock"):
             up = client.call("proxy__upload", {"local_path": local, "remote_path": bad})
             assert up.get("isError") and "invalid 'path'" in text_of(up), (bad, up)
         assert not os.path.exists(os.path.join(confdir, "evil.bin"))
@@ -419,8 +423,9 @@ def main():
         assert up.get("isError") and "not a file" in text_of(up), up
         print("ok  proxy__upload (subdirs, overwrite, unsafe paths, size limit)")
 
-        # proxy__download: a remote tool writes into the client directory, the client fetches it
-        client_dir = client.call("proxy__upload", {"local_path": local, "overwrite": True})["structuredContent"]["clientDir"]
+        # proxy__download: a remote tool writes into the shared folder, the client fetches it
+        client_dir = client.call("proxy__upload", {"local_path": local, "overwrite": True})["structuredContent"]["root"]
+        assert os.path.normcase(os.path.realpath(client_dir)) == os.path.normcase(os.path.realpath(uploads))
         result_bytes = os.urandom(5000)
         remote_out = os.path.join(client_dir, "out", "result.ses")
         assert text_of(client.call("alpha__write", {"path": remote_out, "hex": result_bytes.hex()})) == "written"
@@ -438,18 +443,18 @@ def main():
         assert not down.get("isError"), down
         with open(named, "rb") as f:
             assert f.read() == result_bytes
-        for bad, why in (("../e2e2/x", "invalid 'path'"), (cfg_path, "can be downloaded"),
+        for bad, why in (("../e2e2/x", "invalid 'path'"), (cfg_path, "can be used"),
                          ("out/missing.ses", "no such file")):
             down = client.call("proxy__download", {"remote_path": bad, "local_path": os.path.join(dl_dir, "bad")})
             assert down.get("isError") and why in text_of(down), (bad, down)
         if os.name != "nt":
             os.symlink(cfg_path, os.path.join(client_dir, "escape.json"))
             down = client.call("proxy__download", {"remote_path": "escape.json", "local_path": os.path.join(dl_dir, "e")})
-            assert down.get("isError") and "can be downloaded" in text_of(down), down
+            assert down.get("isError") and "can be used" in text_of(down), down
         assert not os.path.exists(os.path.join(dl_dir, "bad"))
         print("ok  proxy__download (relative/absolute, overwrite, outside paths, symlink escape)")
 
-        # proxy__files: lists the client directory, a subdirectory, non-recursively; never outside it
+        # proxy__files: lists the shared folder, a subdirectory, non-recursively; never outside it
         ls = client.call("proxy__files", {})
         assert not ls.get("isError"), ls
         listing = ls["structuredContent"]
@@ -460,7 +465,7 @@ def main():
         assert by_path["out/result.ses"]["size"] == len(result_bytes)
         assert by_path["boards"]["type"] == "directory" and by_path["board.bin"]["modified"].endswith("Z")
         assert "escape.json" not in by_path, by_path  # link leading outside is left out
-        assert not any(".upload-" in p for p in by_path)
+        assert not any(".upload-" in p or p.endswith(".lock") or ".mcp-proxy" in p for p in by_path), by_path
         assert "out/result.ses" in text_of(ls)
         sub = client.call("proxy__files", {"remote_path": "boards", "recursive": False})["structuredContent"]
         assert [e["path"] for e in sub["entries"]] == ["boards/rev2"], sub
@@ -470,6 +475,24 @@ def main():
         ls = client.call("proxy__files", {"remote_path": "nothing"})
         assert ls.get("isError") and "no such directory" in text_of(ls), ls
         print("ok  proxy__files (recursive, subdirectory, outside paths refused)")
+
+        # .lock: while a file is open the proxy holds <file>.lock; others wait, then get "locked"
+        lock = os.path.join(uploads, "board.bin.lock")
+        with open(lock, "w") as f:
+            f.write('{"owner": "someone else"}')
+        up = client.call("proxy__upload", {"local_path": local, "overwrite": True})
+        assert up.get("isError") and "locked" in text_of(up), up
+        down = client.call("proxy__download", {"remote_path": "board.bin", "local_path": os.path.join(dl_dir, "l.bin")})
+        assert down.get("isError") and "locked" in text_of(down), down
+        ls = client.call("proxy__files", {})["structuredContent"]
+        assert {e["path"]: e for e in ls["entries"]}["board.bin"].get("locked") is True, ls
+        assert "[locked]" in text_of(client.call("proxy__files", {}))
+        old = time.time() - 120  # older than lock_stale_sec: left over by a crash
+        os.utime(lock, (old, old))
+        up = client.call("proxy__upload", {"local_path": local, "overwrite": True})
+        assert not up.get("isError"), up
+        assert not os.path.exists(lock), "stale lock not removed"
+        print("ok  .lock: open files are locked, others wait and give up, stale locks removed")
 
         client.drain()
         assert text_of(client.call("alpha__grow")) == "extra_1"
@@ -558,8 +581,9 @@ def main():
         assert http_post_status(base + "/v1/workers/register", bad_key, {"name": "x"}) == 403
         assert http_post_status(base + "/v1/workers/poll", key, {"id": "0123456789abcdef"}) == 404
         worker_log = open(os.path.join(tmp, "worker.log"), "w")
+        w1files = os.path.join(tmp, "w1files")  # the worker's replica of the shared folder
         wargv = [a.client, "--server", client_base, "--token", key, "--worker", "--name", "w1", "--bench-ms", "200",
-                 "--log-level", "debug"]
+                 "--files-dir", w1files, "--log-level", "debug"]
         if tls:
             wargv += ["--ca-cert", crt]
         flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
@@ -595,6 +619,36 @@ def main():
             out = text_of(client.call("proxy__nodes"))
             assert "worker w1" in out and "delta" in out and "score 100" in out, out
             print("ok  service run by worker nodes only; proxy__nodes")
+
+            # On-demand replication: the worker fetches the files a call names (paths rewritten
+            # to its replica) and sends back what the tool wrote before answering.
+            board = os.path.join(uploads, "board.bin")
+            assert not os.path.exists(os.path.join(w1files, "board.bin"))
+            assert text_of(client.call("delta__cat", {"path": board})) == payload.hex()
+            with open(os.path.join(w1files, "board.bin"), "rb") as f:
+                assert f.read() == payload
+            assert not os.path.exists(os.path.join(w1files, "boards")), "only the named file is replicated"
+            new_payload = os.urandom(3000)
+            local2 = os.path.join(tmp, "board2.bin")
+            with open(local2, "wb") as f:
+                f.write(new_payload)
+            assert not client.call("proxy__upload", {"local_path": local2, "remote_path": "board.bin",
+                                                     "overwrite": True}).get("isError")
+            assert text_of(client.call("delta__cat", {"path": board})) == new_payload.hex()  # changed: fetched again
+            out_bytes = os.urandom(4000)
+            out_path = os.path.join(uploads, "work", "fromworker.ses")
+            r = client.call("delta__write", {"path": out_path, "hex": out_bytes.hex()})
+            assert text_of(r) == "written", r
+            with open(out_path, "rb") as f:  # on the server as soon as the call returned
+                assert f.read() == out_bytes
+            assert os.path.exists(os.path.join(w1files, "work", "fromworker.ses"))
+            assert not os.path.exists(out_path + ".lock")
+            # A file deleted on the server: the worker drops its stale copy when a call names it.
+            os.remove(out_path)
+            r = client.call("delta__cat", {"path": out_path})
+            assert r.get("isError") or "error" in json.dumps(r).lower(), r
+            assert not os.path.exists(os.path.join(w1files, "work", "fromworker.ses"))
+            print("ok  files replicated on demand to the worker and back (paths rewritten, .lock released)")
         finally:
             if worker.poll() is None:
                 if os.name == "nt":

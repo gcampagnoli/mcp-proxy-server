@@ -52,6 +52,10 @@ void usage() {
                  "  --instances N       processes per service (default: pool.worker_instances, or as many\n"
                  "                      as the CPUs and free memory of this machine hold)\n"
                  "  --bench-ms N        duration of the startup benchmark (default: 1500)\n"
+                 "  --files-dir DIR     replica of the server's shared folder: the files a call names are\n"
+                 "                      fetched before it and what the tool writes is sent back (default:\n"
+                 "                      the server's own path)\n"
+                 "  --no-sync           do not replicate files\n"
                  "  --benchmark         measure CPU and memory of this machine, print the result and exit\n"
                  "  --version, --help\n";
 }
@@ -95,6 +99,8 @@ int main(int argc, char** argv) {
         else if (a == "--benchmark") benchmark = true;
         else if (a == "--name") wopt.name = next();
         else if (a == "--instances") wopt.instances = std::atoi(next().c_str());
+        else if (a == "--files-dir") wopt.files_dir = next();
+        else if (a == "--no-sync") wopt.sync = false;
         else if (a == "--bench-ms") {
             wopt.bench_ms = std::atoi(next().c_str());
             bench_ms_set = true;

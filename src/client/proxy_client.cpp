@@ -100,8 +100,9 @@ json ProxyClient::local_tool_defs() const {
          {"description",
           "Upload a file from this computer to the machine running the remote MCP servers, so that their tools "
           "can read it. Returns the absolute path of the file on the server: pass that path to the remote tools "
-          "(local paths of this computer do not exist there). Files are stored in a directory of this client on "
-          "the server; remote_path may contain subdirectories."},
+          "(local paths of this computer do not exist there). Files go to the shared folder of the server, the "
+          "same for every client and replicated to the worker nodes that run the tools; remote_path may contain "
+          "subdirectories. While a file is being written it is locked (a '.lock' file next to it)."},
          {"inputSchema",
           {{"type", "object"},
            {"properties",
@@ -118,16 +119,16 @@ json ProxyClient::local_tool_defs() const {
         {{"name", local_name("download")},
          {"title", "Download a file from the MCP proxy server"},
          {"description",
-          "Download a file from this client's directory on the machine running the remote MCP servers (the "
-          "directory where proxy__upload stores files, reported as clientDir) to this computer. To fetch the "
-          "output of a remote tool, have the tool write it inside that directory first. remote_path is relative "
-          "to that directory or an absolute server path inside it."},
+          "Download a file from the shared folder of the machine running the remote MCP servers (where "
+          "proxy__upload stores files, reported as root) to this computer. To fetch the output of a remote tool, "
+          "have the tool write it inside that folder first. remote_path is relative to the folder or an absolute "
+          "server path inside it."},
          {"inputSchema",
           {{"type", "object"},
            {"properties",
             {{"remote_path",
               {{"type", "string"},
-               {"description", "File on the server: relative to this client's directory, or an absolute path in it"}}},
+               {"description", "File on the server: relative to the shared folder, or an absolute path in it"}}},
              {"local_path",
               {{"type", "string"},
                {"description", "Destination on this computer: a file path, or an existing directory to keep the "
@@ -140,16 +141,17 @@ json ProxyClient::local_tool_defs() const {
         {{"name", local_name("files")},
          {"title", "List files on the MCP proxy server"},
          {"description",
-          "List the files in this client's directory on the machine running the remote MCP servers: what was "
-          "uploaded with proxy__upload and what remote tools wrote there. Gives the absolute directory path, and "
-          "for each entry its relative path, type, size and modification time (UTC); the paths can be passed to "
-          "proxy__download or, joined to the directory, to the remote tools."},
+          "List the files in the shared folder of the machine running the remote MCP servers (the same for every "
+          "client): what was uploaded with proxy__upload and what remote tools wrote there. Gives the absolute "
+          "folder path, and for each entry its relative path, type, size, modification time (UTC) and whether it "
+          "is locked (open by another client or by the replication); the paths can be passed to proxy__download "
+          "or, joined to the folder, to the remote tools."},
          {"inputSchema",
           {{"type", "object"},
            {"properties",
             {{"remote_path",
               {{"type", "string"},
-               {"description", "Subdirectory to list, relative or absolute inside the client's directory "
+               {"description", "Subdirectory to list, relative or absolute inside the shared folder "
                                "(default: all of it)"}}},
              {"recursive",
               {{"type", "boolean"}, {"description", "Include subdirectories' contents (default: true)"}}}}}}},
@@ -641,8 +643,8 @@ json ProxyClient::tool_upload(const json& args) {
     std::ostringstream os;
     os << "Uploaded " << local << " (" << r.value("size", uint64_t{0}) << " bytes, sha256 "
        << r.value("sha256", std::string()) << ").\nPath on the server: " << r.value("path", std::string())
-       << "\nUse this path in the tools of the remote MCP servers. Files they write in "
-       << r.value("clientDir", std::string()) << " can be fetched with " << local_name("download") << ".";
+       << "\nUse this path in the tools of the remote MCP servers. Files they write in the shared folder "
+       << r.value("root", std::string()) << " can be fetched with " << local_name("download") << ".";
     json result = text_result(os.str());
     result["structuredContent"] = r;
     return result;
@@ -733,6 +735,7 @@ json ProxyClient::tool_files(const json& args) {
             else os << "  " << e.value("size", uint64_t{0}) << " bytes";
             std::string m = e.value("modified", std::string());
             if (!m.empty()) os << "  " << m;
+            if (e.value("locked", false)) os << "  [locked]";
             os << "\n";
         }
         if (r.value("truncated", false)) os << "(list truncated)\n";

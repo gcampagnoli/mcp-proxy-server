@@ -74,8 +74,11 @@ def handle(msg):
                 f.write(bytes.fromhex(args["hex"]))
             result = text("written")
         elif name == "cat":
-            with open(args["path"], "rb") as f:
-                result = text(f.read().hex())
+            try:
+                with open(args["path"], "rb") as f:
+                    result = text(f.read().hex())
+            except OSError as e:
+                result = {"content": [{"type": "text", "text": f"error: {e}"}], "isError": True}
         elif name == "slow":
             import os
             import time

@@ -100,6 +100,11 @@ ServerConfig parse_config(const json& j) {
     c.max_download_mb = j.value("max_download_mb", c.max_download_mb);
     if (c.max_download_mb < 1 || c.max_download_mb > 16384)
         throw std::invalid_argument("max_download_mb must be within 1..16384");
+    c.lock_wait_ms = j.value("lock_wait_ms", c.lock_wait_ms);
+    if (c.lock_wait_ms < 0 || c.lock_wait_ms > 600000) throw std::invalid_argument("lock_wait_ms must be within 0..600000");
+    c.lock_stale_sec = j.value("lock_stale_sec", c.lock_stale_sec);
+    if (c.lock_stale_sec < 1 || c.lock_stale_sec > 86400 * 7)
+        throw std::invalid_argument("lock_stale_sec must be within 1..604800");
     if (j.contains("revoked_clients")) c.revoked_clients = j["revoked_clients"].get<std::vector<std::string>>();
     if (j.contains("workers")) {
         const json& w = j["workers"];
@@ -773,6 +778,7 @@ json Registry::worker_register(const std::string& client, const std::string& add
                                                : std::string());
     }
     return {{"id", id},
+            {"files", files_info ? files_info() : json(nullptr)},
             {"services", worker_specs_},
             {"servicesSig", worker_specs_sig_},
             {"pollTimeoutSec", kPollSeconds},

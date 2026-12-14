@@ -8,14 +8,17 @@
 //   GET  /v1/events?since=N&timeout=S    long poll: returns {version} once it differs from N
 //   POST /v1/call    {server, method, params, timeout_ms?}  -> {result} | {error}
 //   POST /v1/reload  {server?, restart?}                    -> {version}
-//   POST /v1/upload, GET /v1/download, GET /v1/files        file transfer (upload_dir)
+//   POST /v1/upload, GET /v1/download, GET /v1/files, POST /v1/delete   shared folder (upload_dir)
+//   POST /v1/files/describe {paths}      state of some paths, for the workers' replicas
 //   GET  /v1/nodes                       this machine and the worker nodes, benchmarks, load
 //   POST /v1/workers/register|poll|result|unregister       worker nodes (mcp-proxy-client --worker)
 
 #include "common/bench.hpp"
 #include "common/crypto.hpp"
+#include "common/files.hpp"
 #include "common/jsonrpc.hpp"
 #include "common/log.hpp"
+#include "server/file_store.hpp"
 #include "server/registry.hpp"
 
 #include <httplib.h>
@@ -93,53 +96,6 @@ void send_json(httplib::Response& res, const json& j, int status = 200) {
 
 void send_error(httplib::Response& res, int status, int code, const std::string& message) {
     send_json(res, {{"error", {{"code", code}, {"message", message}}}}, status);
-}
-
-// Validates a client-supplied relative path ("dir/file.pcb"): no absolute
-// paths, drive letters, backslashes, "." or ".." components, control
-// characters. Returns it normalised, or nothing.
-std::optional<std::string> safe_relative_path(const std::string& p) {
-    if (p.empty() || p.size() > 1024) return std::nullopt;
-    std::string out, part;
-    auto flush = [&]() -> bool {
-        if (part.empty() || part == "." || part == ".." || part.size() > 255) return false;
-        if (part.back() == '.' || part.back() == ' ') return false;  // Windows would strip them
-        out += (out.empty() ? "" : "/") + part;
-        part.clear();
-        return true;
-    };
-    for (char c : p) {
-        unsigned char u = static_cast<unsigned char>(c);
-        if (u < 0x20 || u == 0x7f || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' ||
-            c == '>' || c == '|')
-            return std::nullopt;
-        if (c == '/') {
-            if (!flush()) return std::nullopt;
-        } else {
-            part.push_back(c);
-        }
-    }
-    if (!flush()) return std::nullopt;
-    return out;
-}
-
-// True if `p` is `root` or lies below it (both already canonical).
-bool path_within(const std::filesystem::path& root, const std::filesystem::path& p) {
-    auto r = root.begin();
-    auto q = p.begin();
-    for (; r != root.end(); ++r, ++q) {
-        if (r->empty()) continue;  // trailing separator
-        if (q == p.end()) return false;
-#ifdef _WIN32
-        std::string a = r->u8string(), b = q->u8string();
-        std::transform(a.begin(), a.end(), a.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        std::transform(b.begin(), b.end(), b.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        if (a != b) return false;
-#else
-        if (*r != *q) return false;
-#endif
-    }
-    return true;
 }
 
 // Asks the server described by `cfg` (running on this machine) to reload its
@@ -540,20 +496,83 @@ int main(int argc, char** argv) {
         }
     });
 
-    // Raw body = file contents, stored as <upload_dir>/<client>/<path>.
-    std::atomic<uint64_t> upload_seq{0};
-    svr->Post("/v1/upload", [&](const httplib::Request& req, httplib::Response& res) {
-        namespace fs = std::filesystem;
-        if (cfg.upload_dir.empty()) {
-            send_error(res, 403, rpc::InvalidRequest, "uploads are disabled on this server (upload_dir not set)");
-            return;
+    // Shared file folder: upload_dir, one for every client. While the proxy
+    // has a file open it holds "<file>.lock". Workers replicate on demand the
+    // files a call names (POST /v1/files/describe).
+    namespace fs = std::filesystem;
+    std::unique_ptr<FileStore> store;
+    if (!cfg.upload_dir.empty()) {
+        store = std::make_unique<FileStore>(cfg.upload_dir, std::chrono::seconds(cfg.lock_stale_sec));
+        try {
+            store->start();
+        } catch (const std::exception& e) {
+            log::error(e.what());
+            return 1;
         }
-        auto rel = safe_relative_path(req.get_param_value("path"));
-        if (!rel) {
+        log::info("shared files: ", store->root());
+        registry.files_info = [&store] { return json{{"root", store->root()}, {"rootId", store->root_id()}}; };
+    }
+    const std::chrono::milliseconds lock_wait(cfg.lock_wait_ms);
+    const std::chrono::seconds lock_stale(cfg.lock_stale_sec);
+    auto files_off = [&](httplib::Response& res) {
+        if (store) return false;
+        send_error(res, 403, rpc::InvalidRequest, "file transfer is disabled on this server (upload_dir not set)");
+        return true;
+    };
+    // A path given by a client: relative to the folder, or absolute inside
+    // it (also after following links). Sets the HTTP status on failure.
+    auto resolve = [&](const std::string& p, bool allow_absolute, fs::path& target, std::string& rel,
+                       httplib::Response& res) -> bool {
+        fs::path croot = fs::u8path(store->root());
+        fs::path candidate;
+        fs::path raw = fs::u8path(p);
+        if (allow_absolute && !p.empty() && raw.is_absolute()) {
+            candidate = raw;
+        } else {
+            auto r = safe_relative_path(p);
+            if (!r) {
+                send_error(res, 400, rpc::InvalidParams,
+                           "invalid 'path': give a path relative to " + store->root() +
+                               (allow_absolute ? " or an absolute path in it" : "") +
+                               ", without '..', drive letters or special characters");
+                return false;
+            }
+            candidate = croot / fs::u8path(*r);
+        }
+        std::error_code ec;
+        target = fs::weakly_canonical(candidate, ec);
+        if (ec || !path_within(croot, target)) {
+            send_error(res, 403, rpc::InvalidParams, "only files in " + store->root() + " can be used");
+            return false;
+        }
+        rel = target.lexically_relative(croot).generic_u8string();
+        if (!safe_relative_path(rel)) {
+            send_error(res, 400, rpc::InvalidParams, "invalid 'path': " + p);
+            return false;
+        }
+        return true;
+    };
+    auto locked_error = [&](httplib::Response& res, const std::string& rel) {
+        send_error(res, 423, rpc::InvalidRequest,
+                   "'" + rel + "' is locked: another client or the replication has it open (" + rel +
+                       ".lock); try again later");
+    };
+
+    // Raw body = file contents, stored as <upload_dir>/<path>.
+    //   overwrite=1   replace an existing file
+    //   ifMatch=SHA   replace it only if it still has this hash ("none": only
+    //                 if it does not exist); used by the replication
+    svr->Post("/v1/upload", [&](const httplib::Request& req, httplib::Response& res) {
+        if (files_off(res)) return;
+        auto checked = safe_relative_path(req.get_param_value("path"));
+        if (!checked) {
             send_error(res, 400, rpc::InvalidParams,
                        "invalid 'path': give a relative path without '..', drive letters or special characters");
             return;
         }
+        fs::path target;
+        std::string rel;
+        if (!resolve(*checked, false, target, rel, res)) return;
         if (req.body.size() > max_upload) {
             send_error(res, 413, rpc::InvalidParams,
                        "file larger than max_upload_mb (" + std::to_string(cfg.max_upload_mb) + " MB)");
@@ -561,87 +580,54 @@ int main(int argc, char** argv) {
         }
         std::string overwrite_param = req.get_param_value("overwrite");
         bool overwrite = overwrite_param == "1" || overwrite_param == "true";
+        bool conditional = req.has_param("ifMatch");
+        std::string if_match = req.get_param_value("ifMatch");
         std::string client = client_of(req);
-        fs::path target = fs::path(cfg.upload_dir) / fs::u8path(client) / fs::u8path(*rel);
+        auto lock = FileLock::acquire(target, client, "write", lock_wait, lock_stale);
+        if (!lock) {
+            locked_error(res, rel);
+            return;
+        }
         std::error_code ec;
-        if (fs::exists(target, ec) && !overwrite) {
-            send_error(res, 409, rpc::InvalidParams, "'" + *rel + "' already exists (set overwrite)");
+        bool exists = fs::exists(target, ec);
+        if (exists && fs::is_directory(target, ec)) {
+            send_error(res, 409, rpc::InvalidParams, "'" + rel + "' is a directory");
             return;
         }
-        fs::create_directories(target.parent_path(), ec);
-        if (ec) {
-            send_error(res, 500, rpc::InternalError, "cannot create the upload directory: " + ec.message());
-            return;
-        }
-        fs::path tmp = target;
-        tmp += ".upload-" + std::to_string(++upload_seq) + "-" + std::to_string(std::random_device{}());
-        {
-            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-            out.write(req.body.data(), static_cast<std::streamsize>(req.body.size()));
-            out.close();
-            if (!out) {
-                fs::remove(tmp, ec);
-                send_error(res, 500, rpc::InternalError, "cannot write the uploaded file");
+        if (conditional) {
+            std::string current = exists ? sha256_file(target) : std::string("none");
+            if (current != (if_match.empty() ? std::string("none") : if_match)) {
+                send_error(res, 409, rpc::InvalidParams, "'" + rel + "' changed on the server meanwhile");
                 return;
             }
-        }
-        if (overwrite) fs::remove(target, ec);  // rename does not replace files on Windows
-        fs::rename(tmp, target, ec);
-        if (ec) {
-            fs::remove(tmp, ec);
-            send_error(res, 500, rpc::InternalError, "cannot store the uploaded file: " + ec.message());
+        } else if (exists && !overwrite) {
+            send_error(res, 409, rpc::InvalidParams, "'" + rel + "' already exists (set overwrite)");
             return;
         }
-        std::string server_path = fs::absolute(target, ec).lexically_normal().u8string();
-        auto digest = sha256(req.body);
-        log::info("client '", client, "' uploaded ", *rel, " (", req.body.size(), " bytes) to ", server_path);
-        std::string client_dir =
-            fs::absolute(fs::path(cfg.upload_dir) / fs::u8path(client), ec).lexically_normal().u8string();
+        std::string err;
+        if (!write_file_atomic(target, req.body, &err)) {
+            send_error(res, 500, rpc::InternalError, err);
+            return;
+        }
+        lock->release();
+        std::string server_path = target.u8string();
+        log::info("client '", client, "' uploaded ", rel, " (", req.body.size(), " bytes)");
         send_json(res, {{"path", server_path},
-                        {"relativePath", *rel},
+                        {"relativePath", rel},
+                        {"root", store->root()},
                         {"client", client},
-                        {"clientDir", client_dir},
                         {"size", req.body.size()},
-                        {"sha256", to_hex(std::string(reinterpret_cast<const char*>(digest.data()), digest.size()))}});
+                        {"sha256", sha256_hex(req.body)}});
     });
 
-    // Sends a file of <upload_dir>/<client>/: the client's uploads and what
-    // remote tools wrote there. `path` is relative to that directory or an
-    // absolute path inside it; symbolic links cannot lead outside it.
+    // Sends a file of the folder (relative path or absolute path inside it).
     const size_t max_download = static_cast<size_t>(cfg.max_download_mb) * 1024 * 1024;
     svr->Get("/v1/download", [&](const httplib::Request& req, httplib::Response& res) {
-        namespace fs = std::filesystem;
-        if (cfg.upload_dir.empty()) {
-            send_error(res, 403, rpc::InvalidRequest, "file transfer is disabled on this server (upload_dir not set)");
-            return;
-        }
-        std::string p = req.get_param_value("path");
-        std::string client = client_of(req);
-        fs::path root = fs::path(cfg.upload_dir) / fs::u8path(client);
+        if (files_off(res)) return;
+        fs::path target;
+        std::string rel;
+        if (!resolve(req.get_param_value("path"), true, target, rel, res)) return;
         std::error_code ec;
-        fs::path croot = fs::canonical(root, ec);
-        if (ec) {
-            send_error(res, 404, rpc::InvalidParams, "no files for client '" + client + "' on this server yet");
-            return;
-        }
-        fs::path candidate;
-        fs::path raw = fs::u8path(p);
-        if (!p.empty() && raw.is_absolute()) {
-            candidate = raw;
-        } else {
-            auto rel = safe_relative_path(p);
-            if (!rel) {
-                send_error(res, 400, rpc::InvalidParams,
-                           "invalid 'path': give a path relative to " + croot.u8string() + " or an absolute path in it");
-                return;
-            }
-            candidate = croot / fs::u8path(*rel);
-        }
-        fs::path target = fs::weakly_canonical(candidate, ec);
-        if (ec || !path_within(croot, target)) {
-            send_error(res, 403, rpc::InvalidParams, "only files in " + croot.u8string() + " can be downloaded");
-            return;
-        }
         if (!fs::is_regular_file(target, ec)) {
             send_error(res, 404, rpc::InvalidParams, "no such file: " + target.u8string());
             return;
@@ -652,56 +638,73 @@ int main(int argc, char** argv) {
                        "file larger than max_download_mb (" + std::to_string(cfg.max_download_mb) + " MB)");
             return;
         }
-        std::string data;
-        if (!read_file(target.u8string(), data)) {
-            send_error(res, 500, rpc::InternalError, "cannot read " + target.u8string());
+        std::string client = client_of(req);
+        auto lock = FileLock::acquire(target, client, "read", lock_wait, lock_stale);
+        if (!lock) {
+            locked_error(res, rel);
             return;
         }
-        auto digest = sha256(data);
-        log::info("client '", client, "' downloaded ", target.u8string(), " (", data.size(), " bytes)");
+        std::string data;
+        bool ok = read_whole_file(target, data);
+        lock->release();
+        if (!ok) {
+            send_error(res, 404, rpc::InternalError, "cannot read " + target.u8string());
+            return;
+        }
+        log::debug("client '", client, "' downloaded ", rel, " (", data.size(), " bytes)");
         res.set_header("X-Server-Path", target.u8string());
-        res.set_header("X-Content-SHA256",
-                       to_hex(std::string(reinterpret_cast<const char*>(digest.data()), digest.size())));
+        res.set_header("X-Relative-Path", rel);
+        res.set_header("X-Content-SHA256", sha256_hex(data));
         res.set_content(std::move(data), "application/octet-stream");
     });
 
-    // Lists <upload_dir>/<client>/ (or a subdirectory of it). Links that lead
-    // outside the directory are left out; at most 5000 entries.
-    svr->Get("/v1/files", [&](const httplib::Request& req, httplib::Response& res) {
-        namespace fs = std::filesystem;
-        if (cfg.upload_dir.empty()) {
-            send_error(res, 403, rpc::InvalidRequest, "file transfer is disabled on this server (upload_dir not set)");
+    // Removes a file: {path, ifMatch?} (only if it still has that hash).
+    svr->Post("/v1/delete", [&](const httplib::Request& req, httplib::Response& res) {
+        if (files_off(res)) return;
+        json body = json::parse(req.body, nullptr, false);
+        if (body.is_discarded() || !body.is_object() || !body.contains("path") || !body["path"].is_string()) {
+            send_error(res, 400, rpc::InvalidRequest, "expected {path, ifMatch?}");
+            return;
+        }
+        fs::path target;
+        std::string rel;
+        if (!resolve(body["path"].get<std::string>(), true, target, rel, res)) return;
+        std::error_code ec;
+        if (!fs::is_regular_file(target, ec)) {
+            send_error(res, 404, rpc::InvalidParams, "no such file: " + rel);
             return;
         }
         std::string client = client_of(req);
-        std::error_code ec;
-        fs::path root = fs::path(cfg.upload_dir) / fs::u8path(client);
-        std::string root_text = fs::absolute(root, ec).lexically_normal().u8string();
-        fs::path croot = fs::canonical(root, ec);
-        if (ec) {  // nothing uploaded yet
-            send_json(res, {{"root", root_text}, {"path", ""}, {"entries", json::array()}, {"truncated", false}});
+        auto lock = FileLock::acquire(target, client, "delete", lock_wait, lock_stale);
+        if (!lock) {
+            locked_error(res, rel);
             return;
         }
+        if (body.contains("ifMatch") && body["ifMatch"].is_string() && sha256_file(target) != body["ifMatch"]) {
+            send_error(res, 409, rpc::InvalidParams, "'" + rel + "' changed on the server meanwhile");
+            return;
+        }
+        fs::remove(target, ec);
+        lock->release();
+        if (ec) {
+            send_error(res, 500, rpc::InternalError, "cannot delete " + rel + ": " + ec.message());
+            return;
+        }
+        log::info("client '", client, "' deleted ", rel);
+        send_json(res, {{"ok", true}, {"relativePath", rel}});
+    });
+
+    // Lists the folder (or a subdirectory). Links that lead outside it and
+    // the proxy's own files are left out; at most 5000 entries.
+    svr->Get("/v1/files", [&](const httplib::Request& req, httplib::Response& res) {
+        if (files_off(res)) return;
+        fs::path croot = fs::u8path(store->root());
         std::string sub = req.get_param_value("path");
         fs::path dir = croot;
+        std::error_code ec;
         if (!sub.empty() && sub != "." && sub != "/") {
-            fs::path raw = fs::u8path(sub);
-            fs::path candidate;
-            if (raw.is_absolute()) {
-                candidate = raw;
-            } else {
-                auto rel = safe_relative_path(sub);
-                if (!rel) {
-                    send_error(res, 400, rpc::InvalidParams, "invalid 'path'");
-                    return;
-                }
-                candidate = croot / fs::u8path(*rel);
-            }
-            dir = fs::weakly_canonical(candidate, ec);
-            if (ec || !path_within(croot, dir)) {
-                send_error(res, 403, rpc::InvalidParams, "only " + croot.u8string() + " can be listed");
-                return;
-            }
+            std::string rel;
+            if (!resolve(sub, true, dir, rel, res)) return;
             if (!fs::is_directory(dir, ec)) {
                 send_error(res, 404, rpc::InvalidParams, "no such directory: " + dir.u8string());
                 return;
@@ -719,15 +722,18 @@ int main(int argc, char** argv) {
                 return false;
             }
             std::error_code ec2;
+            std::string name = e.path().filename().u8string();
+            if (is_internal_name(name)) return true;
             fs::path real = fs::weakly_canonical(e.path(), ec2);
             if (ec2 || !path_within(croot, real)) return true;  // link leading outside
-            std::string name = e.path().filename().u8string();
-            if (name.find(".upload-") != std::string::npos) return true;  // upload in progress
             bool is_dir = fs::is_directory(real, ec2);
             json item{{"path", e.path().lexically_relative(croot).generic_u8string()},
                       {"type", is_dir ? "directory" : "file"},
                       {"modified", iso_mtime(real)}};
-            if (!is_dir) item["size"] = fs::file_size(real, ec2);
+            if (!is_dir) {
+                item["size"] = fs::file_size(real, ec2);
+                if (FileLock::held(e.path(), lock_stale)) item["locked"] = true;
+            }
             entries.push_back(std::move(item));
             return true;
         };
@@ -745,9 +751,25 @@ int main(int argc, char** argv) {
         std::sort(entries.begin(), entries.end(),
                   [](const json& a, const json& b) { return a["path"].get<std::string>() < b["path"].get<std::string>(); });
         send_json(res, {{"root", croot.u8string()},
-                        {"path", dir.lexically_relative(croot).generic_u8string()},
+                        {"path", dir == croot ? std::string() : dir.lexically_relative(croot).generic_u8string()},
                         {"entries", entries},
                         {"truncated", truncated}});
+    });
+
+    // On-demand replication: the current state of the paths a worker is
+    // about to use. {paths: [relative...]} -> FileStore::describe
+    svr->Post("/v1/files/describe", [&](const httplib::Request& req, httplib::Response& res) {
+        if (files_off(res)) return;
+        json body = json::parse(req.body, nullptr, false);
+        if (body.is_discarded() || !body.is_object() || !body.contains("paths") || !body["paths"].is_array()) {
+            send_error(res, 400, rpc::InvalidRequest, "expected {paths: [...]}");
+            return;
+        }
+        std::vector<std::string> paths;
+        for (const auto& p : body["paths"]) {
+            if (p.is_string() && paths.size() < 1000) paths.push_back(p.get<std::string>());
+        }
+        send_json(res, store->describe(paths));
     });
 
     svr->Get("/v1/nodes", [&](const httplib::Request&, httplib::Response& res) { send_json(res, registry.nodes()); });

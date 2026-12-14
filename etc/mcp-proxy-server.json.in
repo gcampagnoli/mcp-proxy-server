@@ -32,12 +32,17 @@
   // mcp-available.d/NAME.json; each file uses the Claude "mcpServers" format.
   "services_dir": "mcp-enabled.d",
 
-  // Files uploaded by the clients (proxy__upload tool) are stored in
-  // <upload_dir>/<client name>/; proxy__download serves files of that same
-  // directory only. Remove the line to disable both.
+  // Shared file folder, the same for every client: proxy__upload stores
+  // files here, proxy__download and proxy__files serve them, worker nodes
+  // replicate the files their calls name. While the proxy has a file open it
+  // holds "<file>.lock"; others wait up to lock_wait_ms, and a lock older
+  // than lock_stale_sec is left over by a crash. Remove upload_dir to
+  // disable file transfer.
   "upload_dir": "@MCP_PROXY_UPLOAD_DIR@",
   "max_upload_mb": 100,
   "max_download_mb": 100,
+  "lock_wait_ms": 30000,
+  "lock_stale_sec": 600,
 
   // Clients whose keys are refused (names given to mcp-proxy-keygen).
   "revoked_clients": [],

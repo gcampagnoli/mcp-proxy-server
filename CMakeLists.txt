@@ -73,6 +73,7 @@ endif()
 add_library(mcp_common STATIC
     src/common/bench.cpp
     src/common/crypto.cpp
+    src/common/files.cpp
     src/common/log.cpp
     src/common/process.cpp
     src/common/upstream.cpp
@@ -105,6 +106,7 @@ endif()
 
 add_executable(mcp-proxy-server
     src/server/main.cpp
+    src/server/file_store.cpp
     src/server/registry.cpp
 )
 target_link_libraries(mcp-proxy-server PRIVATE mcp_common)
@@ -114,6 +116,7 @@ if(NOT WIN32)
 endif()
 
 add_executable(mcp-proxy-client
+    src/client/file_sync.cpp
     src/client/main.cpp
     src/client/proxy_client.cpp
     src/client/remote_api.cpp

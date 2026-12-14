@@ -8,6 +8,7 @@
 // behind NAT.
 #pragma once
 
+#include "client/file_sync.hpp"
 #include "client/remote_api.hpp"
 #include "common/bench.hpp"
 #include "common/upstream.hpp"
@@ -29,6 +30,8 @@ struct WorkerOptions {
     std::set<std::string> only;   // run only these services (default: all those offered)
     int instances = 0;            // processes per service; 0 = pool.worker_instances, else from the benchmark
     int bench_ms = 1500;
+    std::string files_dir;  // replica of the shared folder (default: the server's path)
+    bool sync = true;       // replicate the files the calls name
 };
 
 class WorkerNode {
@@ -84,6 +87,7 @@ private:
     std::map<std::string, Service> services_;
     std::string id_;
     std::string sig_;
+    std::shared_ptr<FileReplica> replica_;
     uint64_t next_gen_ = 1;
     std::atomic<bool> stopping_{false};
 };
