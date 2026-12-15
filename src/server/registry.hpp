@@ -156,6 +156,7 @@ private:
         json spec;
         PoolSpec pool;
         bool disabled = false;
+        int64_t request_timeout_ms = 0;  // "request_timeout_ms" of the service; 0 = the global one
         std::vector<Instance> locals;
         std::string transport;
         json server_info = json::object();

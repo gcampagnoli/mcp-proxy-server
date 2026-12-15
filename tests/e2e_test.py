@@ -571,6 +571,28 @@ def main():
         assert dt >= 1.1, f"4 calls of 0.6 s on 2 single-call processes took {dt:.2f} s"
         print(f"ok  pool: 2 processes x 1 call, 4 calls in {dt:.2f} s")
 
+        # request_timeout_ms of a service replaces the global timeout for its calls;
+        # the client reads it from the catalog and a caller's timeout_ms still wins.
+        write_json(os.path.join(available, "eps.json"), {"mcpServers": {"eps": dict(
+            mock_spec("eps"), request_timeout_ms=1000)}})
+        enable("eps")
+        client.wait_tools(lambda n: "eps__slow" in n, timeout=30)
+        cat = {s["name"]: s for s in http_get(base + "/v1/catalog", key)["servers"]}
+        assert cat["eps"]["requestTimeoutMs"] == 1000, cat["eps"]
+        assert cat["alpha"]["requestTimeoutMs"] == 120000, cat["alpha"]
+        slow = {"server": "eps", "method": "tools/call", "params": {"name": "slow", "arguments": {"ms": 1800}}}
+        r = http_post(base + "/v1/call", key, slow)
+        assert r.get("error", {}).get("code") == -32001, r
+        r = http_post(base + "/v1/call", key, dict(slow, timeout_ms=5000))
+        assert "result" in r, r
+        r = client.call("eps__slow", {"ms": 1800})
+        assert r.get("isError"), r
+        r = client.call("eps__slow", {"ms": 100})
+        assert not r.get("isError"), r
+        disable("eps")
+        client.wait_tools(lambda n: "eps__slow" not in n)
+        print("ok  request_timeout_ms of a service")
+
         nodes = http_get(base + "/v1/nodes", key)
         b = nodes["server"]["benchmark"]
         assert b["cpus"] >= 1 and b["ramTotalMB"] > 0 and b["cpuSingleMBps"] > 0 and b["memGBps"] > 0, b

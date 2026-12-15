@@ -55,6 +55,12 @@ std::map<std::string, json> parse_servers(const json& j, const std::string& wher
         } catch (const std::invalid_argument& e) {
             throw std::invalid_argument(where + ": server '" + name + "': " + e.what());
         }
+        if (spec.contains("request_timeout_ms")) {
+            const json& t = spec["request_timeout_ms"];
+            if (!t.is_number_integer() || t.get<int64_t>() < 1000 || t.get<int64_t>() > 86400000)
+                throw std::invalid_argument(where + ": server '" + name +
+                                            "': request_timeout_ms must be an integer within 1000..86400000");
+        }
         out[name] = spec;
     }
     return out;
@@ -490,6 +496,8 @@ json Registry::catalog() const {
                            {"resources", l->resources},
                            {"resourceTemplates", l->templates},
                            {"prompts", l->prompts},
+                           {"requestTimeoutMs",
+                            e.request_timeout_ms > 0 ? e.request_timeout_ms : int64_t{config_.request_timeout_ms}},
                            {"pool", pool}});
     }
     return json{{"version", version_}, {"servers", servers}};
@@ -712,7 +720,14 @@ json Registry::call(const std::string& server, const std::string& method, const 
                                                        std::to_string(calls_in_progress_) +
                                                        " running): raise max_workers in its configuration");
         ++calls_in_progress_;
-        t = timeout.value_or(Millis(config_.request_timeout_ms));
+        // The caller's timeout, else the service's request_timeout_ms, else the global one.
+        if (timeout) {
+            t = *timeout;
+        } else {
+            auto it = servers_.find(server);
+            t = Millis(it != servers_.end() && it->second.request_timeout_ms > 0 ? it->second.request_timeout_ms
+                                                                                 : config_.request_timeout_ms);
+        }
     }
     struct Count {
         Registry* r;
@@ -1019,6 +1034,7 @@ void Registry::apply_config(const ServerConfig& cfg, const std::optional<std::st
                 e.pool = PoolSpec{};  // validated when loaded; never here
             }
             e.disabled = spec.value("disabled", false);
+            e.request_timeout_ms = spec.value("request_timeout_ms", int64_t{0});
             for (auto& in : e.locals)
                 if (in.up) to_stop.push_back(std::move(in.up));
             e.locals.clear();

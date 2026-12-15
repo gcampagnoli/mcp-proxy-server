@@ -192,6 +192,8 @@ ProxyClient::Built ProxyClient::build(const json& catalog) const {
         if (!s.is_object() || !s.contains("name") || !s["name"].is_string()) continue;
         const std::string server = s["name"];
         auto list = [&](const char* key) { return s.contains(key) && s[key].is_array() ? s[key] : json::array(); };
+        if (s.contains("requestTimeoutMs") && s["requestTimeoutMs"].is_number_integer())
+            b.timeouts_ms[server] = s["requestTimeoutMs"].get<int>();
 
         for (const auto& t : list("tools")) {
             if (!t.is_object() || !t.contains("name") || !t["name"].is_string()) continue;
@@ -439,6 +441,17 @@ json ProxyClient::do_initialize(const json& params) {
             {"instructions", instructions}};
 }
 
+json ProxyClient::forward(const std::string& server, const std::string& method, const json& params) {
+    if (opt_.call_timeout_ms > 0) return api_.call(server, method, params, opt_.call_timeout_ms);
+    int wait_ms = 120000;  // servers older than requestTimeoutMs use their global timeout, 120000 by default
+    {
+        std::lock_guard<std::mutex> lk(cat_mu_);
+        auto it = built_.timeouts_ms.find(server);
+        if (it != built_.timeouts_ms.end() && it->second > 0) wait_ms = it->second;
+    }
+    return api_.call(server, method, params, wait_ms, /*send_timeout=*/false);
+}
+
 json ProxyClient::do_tools_call(const json& params) {
     std::string name = params.value("name", std::string());
     json args = params.contains("arguments") && params["arguments"].is_object() ? params["arguments"] : json::object();
@@ -454,7 +467,7 @@ json ProxyClient::do_tools_call(const json& params) {
     json p = params;
     p["name"] = route->name;
     try {
-        return api_.call(route->server, "tools/call", p, opt_.call_timeout_ms);
+        return forward(route->server, "tools/call", p);
     } catch (const RpcError& e) {
         if (e.code() == rpc::ServerUnavailable || e.code() == rpc::Timeout) return text_result(e.what(), true);
         throw;
@@ -471,7 +484,7 @@ json ProxyClient::do_resources_read(const json& params) {
     p["uri"] = target->second;
     json r;
     try {
-        r = api_.call(target->first, "resources/read", p, opt_.call_timeout_ms);
+        r = forward(target->first, "resources/read", p);
     } catch (const RpcError&) {
         throw;
     } catch (const std::exception& e) {
@@ -492,7 +505,7 @@ json ProxyClient::do_prompts_get(const json& params) {
     json p = params;
     p["name"] = route->name;
     try {
-        return api_.call(route->server, "prompts/get", p, opt_.call_timeout_ms);
+        return forward(route->server, "prompts/get", p);
     } catch (const RpcError&) {
         throw;
     } catch (const std::exception& e) {
@@ -519,7 +532,7 @@ json ProxyClient::do_complete(const json& params) {
         throw RpcError(rpc::InvalidParams, "unsupported completion reference");
     }
     try {
-        return api_.call(server, "completion/complete", p, opt_.call_timeout_ms);
+        return forward(server, "completion/complete", p);
     } catch (const RpcError&) {
         throw;
     } catch (const std::exception& e) {

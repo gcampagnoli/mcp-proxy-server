@@ -42,7 +42,8 @@ void usage() {
                  "  --separator SEP     between server name and tool name (default: __)\n"
                  "  --local-prefix P    name prefix of the reload/status tools (default: proxy)\n"
                  "  --no-local-tools    do not expose the reload/status tools\n"
-                 "  --timeout-ms N      timeout of forwarded calls (default: 120000)\n"
+                 "  --timeout-ms N      timeout of forwarded calls (default: the request_timeout_ms of\n"
+                 "                      each service on the server, else its global one)\n"
                  "  --log-level LEVEL   debug | info | warn | error (default: info, on stderr)\n"
                  "\nWorker node (the server must list this client in workers.allowed_clients):\n"
                  "  --worker            join the server as a worker node: run the services it marks\n"
@@ -162,7 +163,7 @@ int main(int argc, char** argv) {
         std::fflush(stderr);
         std::_Exit(rc);
     }
-    if (opt.call_timeout_ms <= 0) opt.call_timeout_ms = 120000;
+    if (opt.call_timeout_ms < 0) opt.call_timeout_ms = 0;
 
     int rc;
     try {

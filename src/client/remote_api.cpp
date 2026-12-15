@@ -137,8 +137,9 @@ uint64_t RemoteApi::wait_events(uint64_t since, int timeout_sec) const {
 }
 
 json RemoteApi::call(const std::string& server, const std::string& method, const json& params,
-                     int timeout_ms) const {
-    json body{{"server", server}, {"method", method}, {"params", params}, {"timeout_ms", timeout_ms}};
+                     int timeout_ms, bool send_timeout) const {
+    json body{{"server", server}, {"method", method}, {"params", params}};
+    if (send_timeout) body["timeout_ms"] = timeout_ms;
     json r = post("/v1/call", body, timeout_ms / 1000 + 15);
     if (r.contains("error")) throw RpcError::from_json(r["error"]);
     return r.contains("result") ? r["result"] : json::object();

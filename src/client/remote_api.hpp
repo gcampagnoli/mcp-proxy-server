@@ -30,7 +30,10 @@ public:
     json catalog(int timeout_sec = 15) const;
     uint64_t wait_events(uint64_t since, int timeout_sec) const;
     // Throws RpcError for errors reported by the remote MCP server.
-    json call(const std::string& server, const std::string& method, const json& params, int timeout_ms) const;
+    // timeout_ms is how long to wait for the answer; with send_timeout=false the
+    // server applies its own timeout of the service (which timeout_ms should match).
+    json call(const std::string& server, const std::string& method, const json& params, int timeout_ms,
+              bool send_timeout = true) const;
     json reload(const std::optional<std::string>& server, bool restart) const;
     // Stores `data` in the server's shared folder as <upload_dir>/<remote_path>;
     // returns {path, relativePath, root, client, size, sha256}. With if_match

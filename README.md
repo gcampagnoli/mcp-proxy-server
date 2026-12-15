@@ -174,7 +174,10 @@ di Claude (`claude_desktop_config.json`); un file può definire anche più serve
 ```
 
 Un server stdio ha `command`, `args`, `env`, `cwd`; uno Streamable HTTP ha `url`
-e `headers`; `"disabled": true` lo esclude. I nomi dei server (le chiavi di
+e `headers`; `"disabled": true` lo esclude. `"request_timeout_ms"` (1000–86400000)
+sostituisce per quel servizio il timeout globale delle chiamate, per i tool che
+lavorano a lungo; `mcp-proxy-client` lo legge dal catalogo e lo usa a meno che
+non sia stato avviato con `--timeout-ms`. I nomi dei server (le chiavi di
 `mcpServers`, che diventano i prefissi dei tool) ammettono `A-Z a-z 0-9 _ -`.
 
 ```sh

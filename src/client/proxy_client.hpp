@@ -25,7 +25,7 @@ struct ClientOptions {
     std::string separator = "__";
     std::string local_prefix = "proxy";  // reload/status tools: proxy__reload, proxy__status
     bool local_tools = true;
-    int call_timeout_ms = 120000;
+    int call_timeout_ms = 0;  // 0 = the timeout of each service (requestTimeoutMs of the catalog)
     int poll_timeout_sec = 25;
 };
 
@@ -52,6 +52,7 @@ private:
         json prompts = json::array();
         std::map<std::string, Route> tool_routes;
         std::map<std::string, Route> prompt_routes;
+        std::map<std::string, int> timeouts_ms;  // requestTimeoutMs of each server
         std::string instructions;
     };
 
@@ -78,6 +79,8 @@ private:
     std::string local_name(const std::string& what) const;
     std::string unique_name(const std::string& server, const std::string& name, std::set<std::string>& used) const;
     std::optional<Route> find_route(bool tool, const std::string& name);
+    // Forwards a call with --timeout-ms, or else with the server's timeout of the service.
+    json forward(const std::string& server, const std::string& method, const json& params);
     void watcher_loop();
 
     RemoteApi api_;
